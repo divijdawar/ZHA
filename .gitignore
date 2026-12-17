@@ -1,0 +1,36 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Packaging / build
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# PyTorch / Triton / training artifacts
+.triton/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+captures/
+
+# OS / editor files
+.DS_Store
+.idea/
+.vscode/
