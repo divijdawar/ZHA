@@ -432,3 +432,35 @@ def test_contiguous_gqa_staged_matches_autograd_across_tiles(query_tile, key_til
     assert actual.counts == direct.counts
     torch.testing.assert_close(actual.sums, direct.sums, rtol=1e-11, atol=1e-12)
     torch.testing.assert_close(staged_router.reference_queries.grad, expected_grad, rtol=1e-10, atol=1e-12)
+
+@pytest.mark.parametrize("num_refs", [1, 4])
+@pytest.mark.parametrize("lengths", [None, [13, 13, 13], [13, 9, 13]])
+@pytest.mark.parametrize("custom_map", [False, True])
+def test_batched_analytical_gradients_match_direct_autograd(num_refs, lengths, custom_map):
+    gen = torch.Generator().manual_seed(701 + num_refs)
+    q = torch.randn(3, 6, 13, 4, generator=gen, dtype=torch.float64)
+    k = torch.randn(3, 2, 13, 4, generator=gen, dtype=torch.float64)
+    head_to_kv = torch.tensor([1, 0, 1, 0, 1, 0], dtype=torch.int32) if custom_map else None
+    batch = AttentionBatch(
+        q,
+        k,
+        lengths=torch.tensor(lengths) if lengths is not None else None,
+        head_to_kv=head_to_kv,
+    )
+    ref_init = torch.randn(2, num_refs, 4, generator=torch.Generator().manual_seed(709), dtype=torch.float64)
+    zha_cfg = ZHAConfig(chunk_size=2, depth=3, num_references=num_refs)
+
+    direct_router = ZHA(zha_cfg, kv_heads=2, head_dim=4, dtype=torch.float64)
+    staged_router = ZHA(zha_cfg, kv_heads=2, head_dim=4, dtype=torch.float64)
+    with torch.no_grad():
+        direct_router.reference_queries.copy_(ref_init)
+        staged_router.reference_queries.copy_(ref_init)
+
+    direct = distillation_loss(direct_router, batch, TrainingConfig(query_tile_size=32, key_tile_size=32, node_tile_size=32))
+    expected_grad, = torch.autograd.grad(direct.loss, direct_router.reference_queries)
+
+    trainer = ReferenceTrainer(staged_router, TrainingConfig(query_tile_size=3, key_tile_size=4, node_tile_size=2))
+    actual = trainer.step([batch])
+    assert actual.counts == direct.counts
+    torch.testing.assert_close(actual.sums, direct.sums, rtol=1e-11, atol=1e-12)
+    torch.testing.assert_close(staged_router.reference_queries.grad, expected_grad, rtol=1e-10, atol=1e-12)

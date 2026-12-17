@@ -15,13 +15,12 @@ from adapters import (
     QWEN3_4B_GENERATION_DEFAULTS,
     QWEN3_4B_MAX_POSITION_EMBEDDINGS,
     QWEN3_4B_MODEL_ID,
-    QWEN3_8B_FINGERPRINT,
     BackboneFingerprint,
     MultiLayerReferenceTrainer,
     Qwen3Adapter,
     RouterBundle,
+    ZHACache,
     ZHAQwen3Attention,
-    ZHAQwen3Cache,
     apply_rotary_pos_emb,
     get_qwen3_preset,
 )
@@ -85,7 +84,7 @@ class _TinyQwen3Attention(nn.Module):
         hidden_states: Tensor,
         position_embeddings: tuple[Tensor, Tensor],
         attention_mask: Tensor | None = None,
-        past_key_values: ZHAQwen3Cache | None = None,
+        past_key_values: ZHACache | None = None,
         cache_position: Tensor | None = None,
         **kwargs,
     ) -> tuple[Tensor, Tensor | None]:
@@ -136,7 +135,7 @@ class _TinyQwen3DecoderLayer(nn.Module):
         hidden_states: Tensor,
         position_embeddings: tuple[Tensor, Tensor],
         attention_mask: Tensor | None = None,
-        past_key_values: ZHAQwen3Cache | None = None,
+        past_key_values: ZHACache | None = None,
         cache_position: Tensor | None = None,
         **kwargs,
     ) -> Tensor:
@@ -168,7 +167,7 @@ class _TinyQwen3Model(nn.Module):
         input_ids: Tensor,
         attention_mask: Tensor | None = None,
         position_ids: Tensor | None = None,
-        past_key_values: ZHAQwen3Cache | None = None,
+        past_key_values: ZHACache | None = None,
         use_cache: bool = False,
     ) -> Tensor:
         del use_cache
@@ -202,7 +201,7 @@ class _TinyQwen3ForCausalLM(nn.Module):
         input_ids: Tensor,
         attention_mask: Tensor | None = None,
         position_ids: Tensor | None = None,
-        past_key_values: ZHAQwen3Cache | None = None,
+        past_key_values: ZHACache | None = None,
         use_cache: bool = False,
     ) -> Tensor:
         hidden = self.model(
@@ -238,7 +237,17 @@ def test_qwen3_4b_presets_and_fingerprint_isolation(tmp_path) -> None:
     with pytest.raises(ValueError, match="unknown Qwen3 preset"):
         get_qwen3_preset("qwen3_unknown")
 
-    assert not QWEN3_4B_FINGERPRINT.matches(QWEN3_8B_FINGERPRINT)
+    other_hidden_fp = BackboneFingerprint(
+        model_type="qwen3",
+        num_layers=36,
+        layer_indices=tuple(range(36)),
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        hidden_size=4096,
+        rope_theta=1_000_000.0,
+    )
+    assert not QWEN3_4B_FINGERPRINT.matches(other_hidden_fp)
     old_4b_rope = BackboneFingerprint(
         model_type="qwen3",
         num_layers=36,
@@ -262,13 +271,13 @@ def test_qwen3_4b_presets_and_fingerprint_isolation(tmp_path) -> None:
         bundle_4b.router_for(0).reference_queries,
     )
     with pytest.raises(ValueError, match="different backbone"):
-        RouterBundle.load(ckpt, expected_fingerprint=QWEN3_8B_FINGERPRINT)
+        RouterBundle.load(ckpt, expected_fingerprint=other_hidden_fp)
     with pytest.raises(ValueError, match="different backbone"):
         RouterBundle.load(ckpt, expected_fingerprint=old_4b_rope)
 
-    bundle_8b = RouterBundle(QWEN3_8B_FINGERPRINT, wide)
+    other_bundle = RouterBundle(other_hidden_fp, wide)
     with pytest.raises(ValueError, match="does not match target backbone"):
-        bundle_8b.load_into(ckpt)
+        other_bundle.load_into(ckpt)
 
 def test_qwen3_no_pruning_parity_and_uninstall() -> None:
     model = _build_tiny_qwen3(seed=1, dtype=torch.float64)
@@ -382,7 +391,7 @@ def test_chunked_prefill_cached_decode_and_cache_lifecycle() -> None:
             del layer_idx
             return 0
 
-    with pytest.raises(TypeError, match="ZHAQwen3Cache"):
+    with pytest.raises(TypeError, match="ZHACache"):
         model(tokens[:, :4], past_key_values=_PlainCache(), use_cache=True)
     with pytest.raises(NotImplementedError, match="dense attention weights"):
         layer0 = model.model.layers[0].self_attn
@@ -472,10 +481,10 @@ def test_seeded_pre_rope_initialization_and_multilayer_distillation(tmp_path) ->
         assert direct_grads[idx].norm().item() > 0
 
     # Verify loss decreases over several steps and checkpoint resume is exact.
-    initial_eval = adapter.evaluate_batch(model, trainer_single, tokens).mean_loss.item()
+    initial_eval = sum(trainer_single.evaluate_layer(i, (captured[i],)).loss.item() for i in bundle.layer_indices)
     for _ in range(4):
         adapter.distill_step(model, trainer_single, [{"input_ids": tokens}])
-    later_eval = adapter.evaluate_batch(model, trainer_single, tokens).mean_loss.item()
+    later_eval = sum(trainer_single.evaluate_layer(i, (captured[i],)).loss.item() for i in bundle.layer_indices)
     assert later_eval < initial_eval
 
     ckpt_path = tmp_path / "nested" / "qwen3_trainer.pt"

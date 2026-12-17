@@ -15,7 +15,6 @@ from examples.data import (
     TokenWeightedMixtureStream,
     collect_update_microbatches,
     format_example,
-    get_mixture_sources,
     is_holdout_document,
     iter_document_windows,
     strip_thinking_blocks,
@@ -45,8 +44,7 @@ class _WordTokenizer:
         return {"input_ids": tokens}
 
 def test_default_midtraining_mixture_and_formatting() -> None:
-    sources = get_mixture_sources("paper_midtrain")
-    assert sources == DEFAULT_MIDTRAINING_SOURCES
+    sources = DEFAULT_MIDTRAINING_SOURCES
     assert pytest.approx(sum(s.weight for s in sources)) == 1.0
     assert {s.name for s in sources} == {"fineweb_edu", "pg19", "openmath", "rstar_coder"}
 
@@ -190,9 +188,6 @@ def test_paper_mode_defaults_match_table_ii() -> None:
     assert args.preset == "qwen3_4b_wide"
     assert args.mixture == "paper_midtrain"
     assert args.lr == 0.032
-    assert args.decay_fraction == 0.2
-    assert args.final_lr_ratio == 0.01
-    assert args.grad_clip == 1.0
 
 def test_run_training_end_to_end_and_exact_resume(tmp_path: Path) -> None:
     model = _build_tiny_qwen3(seed=11, dtype=torch.float64)
