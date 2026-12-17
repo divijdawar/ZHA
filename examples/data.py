@@ -261,7 +261,12 @@ def _pack_rows_to_microbatch(
         input_ids[row, : len(tokens)] = torch.tensor(tokens, dtype=torch.long)
         if mask is not None:
             mask[row, : len(tokens)] = 1
-    return {"input_ids": input_ids.to(device=device), "attention_mask": mask.to(device=device) if mask is not None else None}
+    lengths = None if all_equal else torch.tensor([len(tokens) for tokens in windows], dtype=torch.int64)
+    return {
+        "input_ids": input_ids.to(device=device),
+        "attention_mask": mask.to(device=device) if mask is not None else None,
+        "lengths": lengths,
+    }
 
 def collect_update_microbatches(
     stream: TokenWeightedMixtureStream | SyntheticDocumentStream,
@@ -270,10 +275,13 @@ def collect_update_microbatches(
     microbatch_size: int,
     pad_token_id: int,
     device: torch.device | str,
+    max_tokens_per_microbatch: int | None = None,
 ) -> tuple[list[dict[str, Tensor | None]], int, dict[str, int]]:
     """Collect document windows up to tokens_per_update and bucket into microbatches."""
     if tokens_per_update < 1 or microbatch_size < 1:
         raise ValueError("tokens_per_update and microbatch_size must be positive")
+    if max_tokens_per_microbatch is not None and max_tokens_per_microbatch < 1:
+        raise ValueError("max_tokens_per_microbatch must be positive when provided")
     windows: list[list[int]] = []
     source_counts: dict[str, int] = {}
     valid_tokens = 0
@@ -287,11 +295,25 @@ def collect_update_microbatches(
         source_counts[source_name] = source_counts.get(source_name, 0) + len(tokens)
     if not windows:
         raise StopIteration("no document windows remaining in stream")
-    if microbatch_size > 1:
+    if max_tokens_per_microbatch is not None:
         windows.sort(key=len, reverse=True)
+        grouped: list[list[list[int]]] = []
+        current: list[list[int]] = []
+        for window in windows:
+            if current and (len(current) + 1) * len(current[0]) > max_tokens_per_microbatch:
+                grouped.append(current)
+                current = [window]
+            else:
+                current.append(window)
+        if current:
+            grouped.append(current)
+    else:
+        if microbatch_size > 1:
+            windows.sort(key=len, reverse=True)
+        grouped = [windows[s : s + microbatch_size] for s in range(0, len(windows), microbatch_size)]
     microbatches = [
-        _pack_rows_to_microbatch(windows[s : s + microbatch_size], pad_token_id=pad_token_id, device=device)
-        for s in range(0, len(windows), microbatch_size)
+        _pack_rows_to_microbatch(bucket, pad_token_id=pad_token_id, device=device)
+        for bucket in grouped
     ]
     return microbatches, valid_tokens, source_counts
 

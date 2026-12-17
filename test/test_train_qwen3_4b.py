@@ -176,6 +176,26 @@ def test_windowing_and_microbatch_bucketing() -> None:
             counted += int(ids.numel())
     assert counted == valid_tokens
 
+    budget_stream = SyntheticDocumentStream(vocab_size=64, max_seq_len=16, min_seq_len=4, seed=13)
+    budget_batches, budget_tokens, _ = collect_update_microbatches(
+        budget_stream,
+        tokens_per_update=64,
+        microbatch_size=1,
+        max_tokens_per_microbatch=24,
+        pad_token_id=0,
+        device="cpu",
+    )
+    assert budget_tokens >= 64
+    assert any(batch["input_ids"].shape[0] > 1 for batch in budget_batches)
+    for batch in budget_batches:
+        ids = batch["input_ids"]
+        if ids.shape[0] > 1:
+            assert ids.numel() <= 24
+        if batch["lengths"] is not None:
+            assert batch["lengths"].device.type == "cpu"
+            assert batch["attention_mask"] is not None
+            assert torch.equal(batch["lengths"], batch["attention_mask"].sum(dim=1))
+
 def test_paper_mode_defaults_match_table_ii() -> None:
     paper = RUN_MODES["paper"]
     assert paper["max_seq_len"] == 32_768
@@ -188,6 +208,16 @@ def test_paper_mode_defaults_match_table_ii() -> None:
     assert args.preset == "qwen3_4b_wide"
     assert args.mixture == "paper_midtrain"
     assert args.lr == 0.032
+    custom = build_arg_parser().parse_args([
+        "--output-dir", "runs/test",
+        "--max-tokens-per-microbatch", "16384",
+        "--query-tile-size", "128",
+        "--key-tile-size", "2048",
+        "--node-tile-size", "128",
+    ])
+    assert (custom.max_tokens_per_microbatch, custom.query_tile_size, custom.key_tile_size, custom.node_tile_size) == (
+        16384, 128, 2048, 128,
+    )
 
 def test_run_training_end_to_end_and_exact_resume(tmp_path: Path) -> None:
     model = _build_tiny_qwen3(seed=11, dtype=torch.float64)
@@ -234,6 +264,8 @@ def test_run_training_end_to_end_and_exact_resume(tmp_path: Path) -> None:
     assert manifest["trainable_parameters"] == 2 * 2 * 4 * 8
     events = [json.loads(line) for line in (full_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [e["event"] for e in events] == ["eval", "train", "train", "eval", "train", "train", "eval_final"]
+    train_events = [e for e in events if e["event"] == "train"]
+    assert all({"data_seconds", "backbone_seconds", "zha_seconds"} <= e.keys() for e in train_events)
 
     loaded_full = RouterBundle.load(
         full_dir / "router_final.pt",

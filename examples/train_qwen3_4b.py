@@ -147,9 +147,12 @@ def evaluate_heldout(
             for i, c in enumerate(m.counts):
                 counts[layer_idx][i] += c
 
+        item_lengths = item.get("lengths")
         adapter.stream_layer_qk(
             model, item["input_ids"], on_layer,
-            attention_mask=item.get("attention_mask"), position_ids=item.get("position_ids"),
+            attention_mask=None if item_lengths is not None else item.get("attention_mask"),
+            lengths=item_lengths,
+            position_ids=item.get("position_ids"),
         )
 
     per_layer: dict[int, DistillationMetrics] = {}
@@ -181,6 +184,7 @@ def run_training(
     output_dir: str | Path,
     tokens_per_update: int,
     microbatch_size: int = 1,
+    max_tokens_per_microbatch: int | None = None,
     pad_token_id: int = 0,
     seed: int = 0,
     init_tokens: int = 2048,
@@ -246,6 +250,7 @@ def run_training(
             "trainable_parameters": bundle.trainable_parameter_count(),
             "tokens_per_update": tokens_per_update,
             "microbatch_size": microbatch_size,
+            "max_tokens_per_microbatch": max_tokens_per_microbatch,
             "seed": seed,
             "resumed_from": str(resume_path) if resume_path is not None else None,
             "parity_check": parity_result,
@@ -285,12 +290,24 @@ def run_training(
         t0 = time.perf_counter()
         microbatches, valid_tokens, source_counts = collect_update_microbatches(
             train_stream, tokens_per_update=tokens_per_update, microbatch_size=microbatch_size,
-            pad_token_id=pad_token_id, device=input_device,
+            max_tokens_per_microbatch=max_tokens_per_microbatch, pad_token_id=pad_token_id, device=input_device,
         )
-        metrics = adapter.distill_step(model, trainer, microbatches)
+        t_gpu0 = time.perf_counter()
+        data_seconds = t_gpu0 - t0
+        timing: dict[str, Any] = {}
+        metrics = adapter.distill_step(model, trainer, microbatches, timing=timing)
         if input_device.type == "cuda":
             torch.cuda.synchronize(input_device)
-        elapsed = max(time.perf_counter() - t0, 1e-9)
+            events = timing.get("cuda_events", ())
+            for _, end_evt in events:
+                end_evt.synchronize()
+            zha_seconds = sum(start_evt.elapsed_time(end_evt) for start_evt, end_evt in events) / 1000.0
+        else:
+            zha_seconds = float(timing.get("zha_seconds", 0.0))
+        t_end = time.perf_counter()
+        elapsed = max(t_end - t0, 1e-9)
+        gpu_seconds = max(t_end - t_gpu0, 0.0)
+        backbone_seconds = max(gpu_seconds - zha_seconds, 0.0)
 
         step = trainer.completed_steps
         ran_steps += 1
@@ -311,6 +328,9 @@ def run_training(
                 "source_tokens": source_counts,
                 "microbatches": len(microbatches),
                 "step_seconds": round(elapsed, 4),
+                "data_seconds": round(data_seconds, 4),
+                "backbone_seconds": round(backbone_seconds, 4),
+                "zha_seconds": round(zha_seconds, 4),
                 "tokens_per_sec": round(valid_tokens / elapsed, 1),
                 "peak_vram_gb": peak_vram_gb,
             },
@@ -319,7 +339,8 @@ def run_training(
         if verbose:
             print(
                 f"[step {step:4d}/{train_config.steps}] kl={step_loss:.5f} lr={lr:.5g} "
-                f"tok={valid_tokens} ({valid_tokens / elapsed:.0f} tok/s) vram={peak_vram_gb:.2f}GB",
+                f"tok={valid_tokens} ({valid_tokens / elapsed:.0f} tok/s, "
+                f"data={data_seconds:.2f}s bb={backbone_seconds:.2f}s zha={zha_seconds:.2f}s) vram={peak_vram_gb:.2f}GB",
                 flush=True,
             )
 
@@ -379,12 +400,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--tokens-per-update", type=int, default=None)
     parser.add_argument("--microbatch-size", type=int, default=1)
+    parser.add_argument(
+        "--max-tokens-per-microbatch", type=int, default=None,
+        help="Dynamic padded-token budget per microbatch (overrides --microbatch-size when set)",
+    )
+    parser.add_argument("--query-tile-size", type=int, default=None)
+    parser.add_argument("--key-tile-size", type=int, default=None)
+    parser.add_argument("--node-tile-size", type=int, default=None)
     parser.add_argument("--lr", type=float, default=0.032)
     parser.add_argument("--eval-every", type=int, default=None)
     parser.add_argument("--save-every", type=int, default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--dtype", default="bf16", choices=tuple(_DTYPES))
-    parser.add_argument("--device-map", default="auto")
+    parser.add_argument(
+        "--device-map", default="auto",
+        help="HuggingFace device_map (prefer 'cuda:0' on a single 24 GB GPU to avoid accelerate hooks)",
+    )
     parser.add_argument("--attn-implementation", default="sdpa", choices=("sdpa", "flash_attention_2", "eager"))
     parser.add_argument("--keep-think-tags", action="store_true")
     parser.add_argument("--skip-parity-check", action="store_true")
@@ -405,13 +436,15 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     zha_config = get_qwen3_preset(args.preset)
     min_seq_len = max(zha_config.chunk_size + 2, min(512, max_seq_len))
+    default_q_tile = 256 if zha_config.depth > 1 else 512
+    default_n_tile = 256 if zha_config.depth > 1 else 512
     train_config = TrainingConfig(
         steps=steps,
         warmup_steps=min(defaults["warmup_steps"], steps),
         learning_rate=args.lr,
-        query_tile_size=512,
-        key_tile_size=4096,
-        node_tile_size=512,
+        query_tile_size=default_q_tile if args.query_tile_size is None else args.query_tile_size,
+        key_tile_size=4096 if args.key_tile_size is None else args.key_tile_size,
+        node_tile_size=default_n_tile if args.node_tile_size is None else args.node_tile_size,
     )
 
     adapter = Qwen3Adapter()
@@ -451,7 +484,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     val_microbatches, val_tokens, val_sources = collect_update_microbatches(
         val_stream, tokens_per_update=defaults["eval_tokens"], microbatch_size=args.microbatch_size,
-        pad_token_id=pad_token_id, device=input_device,
+        max_tokens_per_microbatch=args.max_tokens_per_microbatch, pad_token_id=pad_token_id, device=input_device,
     )
     print(f"[val set] prepared {len(val_microbatches)} microbatches ({val_tokens} tokens, {val_sources})", flush=True)
 
@@ -465,6 +498,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         output_dir=args.output_dir,
         tokens_per_update=tokens_per_update,
         microbatch_size=args.microbatch_size,
+        max_tokens_per_microbatch=args.max_tokens_per_microbatch,
         pad_token_id=pad_token_id,
         seed=args.seed,
         init_tokens=defaults["init_tokens"],

@@ -371,3 +371,55 @@ def test_bf16_operand_distillation_matches_fp32_reference():
         eval_router.reference_queries.copy_(ref_init)
     eval_metrics = ReferenceTrainer(eval_router).evaluate([AttentionBatch(q_bf16, k_bf16)])
     torch.testing.assert_close(eval_metrics.loss, actual.loss, rtol=1e-5, atol=1e-6)
+
+def test_similar_length_documents_stay_batched_and_ignore_right_padding():
+    from zha.train import _document_groups
+
+    zha_cfg = ZHAConfig(chunk_size=2, depth=3, num_references=4)
+    router = ZHA(zha_cfg, kv_heads=2, head_dim=4, dtype=torch.float64)
+    ref_init = torch.randn(2, 4, 4, generator=torch.Generator().manual_seed(907), dtype=torch.float64)
+    with torch.no_grad():
+        router.reference_queries.copy_(ref_init)
+
+    gen = torch.Generator().manual_seed(911)
+    q = torch.randn(4, 6, 16, 4, generator=gen, dtype=torch.float64)
+    k = torch.randn(4, 2, 16, 4, generator=gen, dtype=torch.float64)
+    lengths = torch.tensor([16, 14, 11, 9], dtype=torch.int64)
+    batch = AttentionBatch(q, k, lengths=lengths)
+
+    groups = list(_document_groups(batch, router))
+    assert len(groups) == 1
+    assert groups[0].queries.shape[0] == 4
+    assert groups[0].lengths is not None and groups[0].lengths.tolist() == [16, 14, 11, 9]
+
+    # Outlier shorter than half the bucket max is split into its own bucket.
+    split_groups = list(_document_groups(AttentionBatch(q, k, lengths=torch.tensor([16, 15, 4, 0])), router))
+    assert [g.queries.shape[0] for g in split_groups] == [2, 1]
+    assert [g.keys.shape[2] for g in split_groups] == [16, 4]
+
+    # Overwriting right-padded positions with distinct finite values must not change loss or grad.
+    q_alt = q.clone()
+    k_alt = k.clone()
+    for row, valid in enumerate(lengths.tolist()):
+        q_alt[row, :, valid:] = 17.5 - row
+        k_alt[row, :, valid:] = -13.25 + row
+
+    cfg = TrainingConfig(query_tile_size=3, key_tile_size=5, node_tile_size=2)
+    single_router = ZHA(zha_cfg, kv_heads=2, head_dim=4, dtype=torch.float64)
+    batched_router = ZHA(zha_cfg, kv_heads=2, head_dim=4, dtype=torch.float64)
+    alt_router = ZHA(zha_cfg, kv_heads=2, head_dim=4, dtype=torch.float64)
+    for r in (single_router, batched_router, alt_router):
+        with torch.no_grad():
+            r.reference_queries.copy_(ref_init)
+
+    per_row_batches = [AttentionBatch(q[i : i + 1, :, :n], k[i : i + 1, :, :n]) for i, n in enumerate(lengths.tolist())]
+    m_single = ReferenceTrainer(single_router, cfg).step(per_row_batches)
+    m_batched = ReferenceTrainer(batched_router, cfg).step([batch])
+    m_alt = ReferenceTrainer(alt_router, cfg).step([AttentionBatch(q_alt, k_alt, lengths=lengths)])
+    m_eval = ReferenceTrainer(router, cfg).evaluate([batch])
+
+    torch.testing.assert_close(m_batched.sums, m_single.sums, rtol=1e-11, atol=1e-12)
+    torch.testing.assert_close(m_alt.sums, m_single.sums, rtol=1e-11, atol=1e-12)
+    torch.testing.assert_close(m_eval.sums, m_single.sums, rtol=1e-11, atol=1e-12)
+    torch.testing.assert_close(batched_router.reference_queries.grad, single_router.reference_queries.grad, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(alt_router.reference_queries.grad, single_router.reference_queries.grad, rtol=1e-10, atol=1e-12)

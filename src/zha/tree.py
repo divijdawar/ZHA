@@ -78,24 +78,41 @@ def _slice_nodes(nodes: TreeLevel, start: int, *, clone: bool = False) -> TreeLe
         end_positions=end_positions,
     )
 
-def _summarize_children(keys: Tensor, biases: Tensor, references: Tensor) -> tuple[Tensor, Tensor]:
+def _summarize_children(
+    keys: Tensor,
+    biases: Tensor,
+    references: Tensor,
+    *,
+    zero_biases: bool = False,
+) -> tuple[Tensor, Tensor]:
     """Merge C children per reference; raw keys broadcast their R=1 axis."""
     keys = keys.to(dtype=references.dtype)
-    biases = biases.to(dtype=references.dtype).transpose(-1, -2)
     scale = 1.0 / sqrt(keys.shape[-1])
     if keys.shape[-2] == 1:
         raw_keys = keys.squeeze(-2)
         scores = torch.matmul(references, raw_keys.transpose(-1, -2)) * scale
-        log_weights = torch.log_softmax(scores + biases, dim=-1)
+        if zero_biases:
+            log_weights = torch.log_softmax(scores, dim=-1)
+        else:
+            biases_t = biases.to(dtype=references.dtype).transpose(-1, -2)
+            log_weights = torch.log_softmax(scores + biases_t, dim=-1)
         weights = log_weights.exp()
         summary_keys = torch.matmul(weights, raw_keys)
     else:
-        scores = (keys * references.unsqueeze(-3)).sum(dim=-1).transpose(-1, -2) * scale
-        log_weights = torch.log_softmax(scores + biases, dim=-1)
+        keys_r = keys.transpose(-3, -2)
+        scores = torch.matmul(references.unsqueeze(-2), keys_r.transpose(-1, -2)).squeeze(-2) * scale
+        if zero_biases:
+            log_weights = torch.log_softmax(scores, dim=-1)
+        else:
+            biases_t = biases.to(dtype=references.dtype).transpose(-1, -2)
+            log_weights = torch.log_softmax(scores + biases_t, dim=-1)
         weights = log_weights.exp()
-        summary_keys = (weights.transpose(-1, -2).unsqueeze(-1) * keys).sum(dim=-3)
+        summary_keys = torch.matmul(weights.unsqueeze(-2), keys_r).squeeze(-2)
     safe_log_weights = log_weights.masked_fill(log_weights.isneginf(), 0.0)
-    summary_biases = (weights * (biases - safe_log_weights)).sum(dim=-1)
+    if zero_biases:
+        summary_biases = -(weights * safe_log_weights).sum(dim=-1)
+    else:
+        summary_biases = (weights * (biases_t - safe_log_weights)).sum(dim=-1)
     return summary_keys, summary_biases
 
 def _append_nodes(existing: TreeLevel, incoming: TreeLevel) -> TreeLevel:
@@ -166,17 +183,42 @@ def _build_parents(
     count //= chunk_size
     complete = count * chunk_size
     end_positions = children.end_positions[:, chunk_size - 1:complete:chunk_size]
-    node_references = references[None, :, None, :, :].expand(batch, heads, count, -1, -1)
+    zero_biases = children.level == 0 and not children.biases.requires_grad
+    inverse_rotate = getattr(rotate_queries, "_inverse_rotate", None) if rotate_queries is not None else None
     with torch.autocast(device_type=children.keys.device.type, enabled=False):
-        if rotate_queries is not None:
-            rotated = rotate_queries(node_references, end_positions)
-            if (rotated.shape != node_references.shape or rotated.dtype != references.dtype or rotated.device != references.device):
-                raise ValueError("rotate_queries must preserve query shape, dtype, and device")
-            node_references = rotated
+        if (
+            zero_biases
+            and child_refs == 1
+            and chunk_size < references.shape[1]
+            and inverse_rotate is not None
+            and not children.keys.requires_grad
+        ):
+            # When C < R and rotation is orthogonal RoPE, <R(p) r, k> = <r, R(-p) k>
+            # avoids expanding and rotating [Hkv, R, D] references across every node.
+            raw_keys = children.keys[:, :, :complete].squeeze(-2).reshape(batch, heads, count, chunk_size, dim).to(references.dtype)
+            with torch.no_grad():
+                rot_keys = inverse_rotate(raw_keys, end_positions)
+            if rot_keys.shape != raw_keys.shape or rot_keys.dtype != references.dtype or rot_keys.device != references.device:
+                raise ValueError("rotate_queries inverse must preserve key shape, dtype, and device")
+            scores = torch.matmul(references[None, :, None], rot_keys.transpose(-1, -2)) * (1.0 / sqrt(dim))
+            log_weights = torch.log_softmax(scores, dim=-1)
+            weights = log_weights.exp()
+            summary_keys = torch.matmul(weights, raw_keys)
+            safe_log_weights = log_weights.masked_fill(log_weights.isneginf(), 0.0)
+            summary_biases = -(weights * safe_log_weights).sum(dim=-1)
+        else:
+            node_references = references[None, :, None, :, :].expand(batch, heads, count, -1, -1)
+            if rotate_queries is not None:
+                rotated = rotate_queries(node_references, end_positions)
+                if (rotated.shape != node_references.shape or rotated.dtype != references.dtype or rotated.device != references.device):
+                    raise ValueError("rotate_queries must preserve query shape, dtype, and device")
+                node_references = rotated
 
-        grouped_keys = children.keys[:, :, :complete].reshape(batch, heads, count, chunk_size, child_refs, dim)
-        grouped_biases = children.biases[:, :, :complete].reshape(batch, heads, count, chunk_size, child_refs)
-        summary_keys, summary_biases = _summarize_children(grouped_keys, grouped_biases, node_references)
+            grouped_keys = children.keys[:, :, :complete].reshape(batch, heads, count, chunk_size, child_refs, dim)
+            grouped_biases = children.biases[:, :, :complete].reshape(batch, heads, count, chunk_size, child_refs)
+            summary_keys, summary_biases = _summarize_children(
+                grouped_keys, grouped_biases, node_references, zero_biases=zero_biases,
+            )
     spans = torch.stack((children.spans[:complete:chunk_size, 0], children.spans[chunk_size - 1:complete:chunk_size, 1]), dim=-1)
     return TreeLevel(children.level + 1, summary_keys, summary_biases, spans, end_positions)
 

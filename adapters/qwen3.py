@@ -1,6 +1,7 @@
 """ZHA model adapter for Qwen/Qwen3-4B-Instruct-2507 (and compatible Qwen3 backbones)."""
 
 from collections.abc import Callable, Iterable
+import time
 from typing import Any
 
 import torch
@@ -73,21 +74,57 @@ def _module_device(module: nn.Module) -> torch.device | None:
         return tensor.device
     return None
 
-def make_qwen3_rotate_queries(rotary_emb: nn.Module) -> RotateQueries:
+def _build_qwen3_rotate_queries(
+    rotary_emb: nn.Module,
+    *,
+    cached_seq_len: int | None = None,
+) -> RotateQueries:
     """Wrap Qwen3's rotary_emb as a differentiable FP32/FP64 RotateQueries callback."""
+    table_cache: dict[tuple[torch.device, torch.dtype], tuple[Tensor, Tensor]] = {}
 
-    def rotate_queries(node_references: Tensor, end_positions: Tensor) -> Tensor:
-        batch, _, count, _, dim = node_references.shape
-        target_device, target_dtype = node_references.device, node_references.dtype
+    def get_cos_sin(end_positions: Tensor, target_device: torch.device, target_dtype: torch.dtype, dim: int) -> tuple[Tensor, Tensor]:
+        if cached_seq_len is not None:
+            key = (target_device, target_dtype)
+            cached = table_cache.get(key)
+            if cached is None:
+                call_device = _module_device(rotary_emb) or target_device
+                dummy = torch.empty((1, cached_seq_len, dim), device=call_device, dtype=target_dtype)
+                all_ids = torch.arange(cached_seq_len, device=call_device, dtype=torch.long).unsqueeze(0)
+                with torch.no_grad(), torch.autocast(device_type=call_device.type, enabled=False):
+                    cos_all, sin_all = rotary_emb(dummy, all_ids)
+                cached = (
+                    cos_all.to(device=target_device, dtype=target_dtype),
+                    sin_all.to(device=target_device, dtype=target_dtype),
+                )
+                table_cache[key] = cached
+            idx = end_positions[0].to(device=target_device, dtype=torch.long)
+            return cached[0][:, idx][:, None, :, None, :], cached[1][:, idx][:, None, :, None, :]
+
+        batch, count = end_positions.shape
         call_device = _module_device(rotary_emb) or target_device
         dummy = torch.empty((batch, count, dim), device=call_device, dtype=target_dtype)
-        with torch.autocast(device_type=call_device.type, enabled=False):
+        with torch.no_grad(), torch.autocast(device_type=call_device.type, enabled=False):
             cos, sin = rotary_emb(dummy, end_positions.to(device=call_device))
-        cos = cos.to(device=target_device, dtype=target_dtype)[:, None, :, None, :]
-        sin = sin.to(device=target_device, dtype=target_dtype)[:, None, :, None, :]
+        return (
+            cos.to(device=target_device, dtype=target_dtype)[:, None, :, None, :],
+            sin.to(device=target_device, dtype=target_dtype)[:, None, :, None, :],
+        )
+
+    def rotate_queries(node_references: Tensor, end_positions: Tensor) -> Tensor:
+        cos, sin = get_cos_sin(end_positions, node_references.device, node_references.dtype, node_references.shape[-1])
         return (node_references * cos) + (rotate_half(node_references) * sin)
 
+    def inverse_rotate(keys: Tensor, end_positions: Tensor) -> Tensor:
+        cos, sin = get_cos_sin(end_positions, keys.device, keys.dtype, keys.shape[-1])
+        return (keys * cos) - (rotate_half(keys) * sin)
+
+    rotate_queries._inverse_rotate = inverse_rotate  # type: ignore[attr-defined]
+    rotate_queries._rotary_emb = rotary_emb  # type: ignore[attr-defined]
     return rotate_queries
+
+def make_qwen3_rotate_queries(rotary_emb: nn.Module) -> RotateQueries:
+    """Wrap Qwen3's rotary_emb as a differentiable FP32/FP64 RotateQueries callback."""
+    return _build_qwen3_rotate_queries(rotary_emb)
 
 def _extract_rope_theta(config: Any) -> float | None:
     theta = getattr(config, "rope_theta", None)
@@ -114,6 +151,14 @@ def _lengths_from_attention_mask(attention_mask: Tensor | None, batch: int, seq_
     if not torch.equal(mask, expected):
         raise ValueError("attention_mask must be right-padded with contiguous valid prefixes starting at index 0")
     return lengths
+
+def _validate_lengths(lengths: Tensor, batch: int, seq_len: int) -> Tensor:
+    if lengths.shape != (batch,) or lengths.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"lengths must be an integer tensor of shape [{batch}]")
+    cpu_lengths = lengths.detach().to(device="cpu", dtype=torch.int64)
+    if any(not 0 <= int(count) <= seq_len for count in cpu_lengths.tolist()):
+        raise ValueError(f"lengths must be within 0..{seq_len}")
+    return cpu_lengths
 
 class ZHAQwen3Attention(nn.Module):
     """Drop-in Qwen3Attention wrapper preserving native projections, QK-norm, and RoPE."""
@@ -356,7 +401,8 @@ class Qwen3Adapter:
 
                 handles.append(backbone.layers[idx].self_attn.q_norm.register_forward_hook(hook))
             with torch.no_grad():
-                model(input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids, use_cache=False)
+                # Skip lm_head and drop validated right-padding mask so causal SDPA stays on its fast path.
+                backbone(input_ids=input_ids, attention_mask=None, position_ids=position_ids, use_cache=False)
         finally:
             for handle in handles:
                 handle.remove()
@@ -369,14 +415,22 @@ class Qwen3Adapter:
         on_layer_batch: Callable[[int, AttentionBatch], None],
         *,
         attention_mask: Tensor | None = None,
+        lengths: Tensor | None = None,
         position_ids: Tensor | None = None,
     ) -> None:
-        """Run frozen native Qwen3 forward and stream post-RoPE (Q, K) layer-by-layer."""
+        """Run frozen native Qwen3 backbone and stream post-RoPE (Q, K) layer-by-layer."""
         fp = self.fingerprint(model)
         backbone = self._ensure_native_attention(model)
         bsz, seq_len = input_ids.shape
-        lengths = _lengths_from_attention_mask(attention_mask, bsz, seq_len)
-        cpu_lengths = lengths.to(device="cpu") if lengths is not None else None
+        if lengths is not None:
+            if attention_mask is not None:
+                raise ValueError("pass either attention_mask or lengths, not both")
+            cpu_lengths: Tensor | None = _validate_lengths(lengths, bsz, seq_len)
+        else:
+            mask_lengths = _lengths_from_attention_mask(attention_mask, bsz, seq_len)
+            cpu_lengths = mask_lengths.to(device="cpu") if mask_lengths is not None else None
+        if cpu_lengths is not None and all(int(count) == seq_len for count in cpu_lengths.tolist()):
+            cpu_lengths = None
         handles: list[Any] = []
         scratch: dict[int, dict[str, Any]] = {}
         visited: set[int] = set()
@@ -412,7 +466,8 @@ class Qwen3Adapter:
                 handles.append(attn.register_forward_hook(post_hook))
 
             with torch.no_grad():
-                model(input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids, use_cache=False)
+                # Skip lm_head and drop validated right-padding mask so causal SDPA stays on its fast path.
+                backbone(input_ids=input_ids, attention_mask=None, position_ids=position_ids, use_cache=False)
         finally:
             scratch.clear()
             for handle in handles:
@@ -428,15 +483,46 @@ class Qwen3Adapter:
         input_ids: Tensor,
         *,
         attention_mask: Tensor | None = None,
+        lengths: Tensor | None = None,
         position_ids: Tensor | None = None,
         planned_counts: tuple[int, ...] | None = None,
+        timing: dict[str, Any] | None = None,
     ) -> dict[int, DistillationMetrics]:
         results: dict[int, DistillationMetrics] = {}
+        backbone = _get_qwen3_backbone(model)
+        cached_rotate: RotateQueries | None = None
+        if position_ids is None and getattr(trainer.rotate_queries, "_rotary_emb", None) is backbone.rotary_emb:
+            cached_rotate = _build_qwen3_rotate_queries(backbone.rotary_emb, cached_seq_len=int(input_ids.shape[1]))
+
+        def on_layer(layer_idx: int, batch: AttentionBatch) -> None:
+            if timing is None:
+                results[layer_idx] = trainer.accumulate_layer(
+                    layer_idx, batch, planned_counts=planned_counts, rotate_queries=cached_rotate,
+                )
+                return
+            if batch.queries.device.type == "cuda":
+                stream = torch.cuda.current_stream(batch.queries.device)
+                start_evt = torch.cuda.Event(enable_timing=True)
+                end_evt = torch.cuda.Event(enable_timing=True)
+                start_evt.record(stream)
+                results[layer_idx] = trainer.accumulate_layer(
+                    layer_idx, batch, planned_counts=planned_counts, rotate_queries=cached_rotate,
+                )
+                end_evt.record(stream)
+                timing.setdefault("cuda_events", []).append((start_evt, end_evt))
+            else:
+                t0 = time.perf_counter()
+                results[layer_idx] = trainer.accumulate_layer(
+                    layer_idx, batch, planned_counts=planned_counts, rotate_queries=cached_rotate,
+                )
+                timing["zha_seconds"] = timing.get("zha_seconds", 0.0) + (time.perf_counter() - t0)
+
         self.stream_layer_qk(
             model,
             input_ids,
-            lambda i, b: results.__setitem__(i, trainer.accumulate_layer(i, b, planned_counts=planned_counts)),
+            on_layer,
             attention_mask=attention_mask,
+            lengths=lengths,
             position_ids=position_ids,
         )
         return results
@@ -446,6 +532,8 @@ class Qwen3Adapter:
         model: nn.Module,
         trainer: MultiLayerReferenceTrainer,
         microbatches: Iterable[dict[str, Tensor | None]],
+        *,
+        timing: dict[str, Any] | None = None,
     ) -> MultiLayerMetrics:
         """Execute one full multi-microbatch joint distillation update over all layers."""
         fp = self.fingerprint(model)
@@ -454,23 +542,33 @@ class Qwen3Adapter:
             raise ValueError("microbatches must be non-empty")
 
         lengths_and_heads: list[tuple[int, int]] = []
+        prepared: list[tuple[dict[str, Tensor | None], Tensor | None]] = []
         for item in items:
             ids = item["input_ids"]
             if ids is None or ids.ndim != 2:
                 raise ValueError("each microbatch must provide 2D 'input_ids'")
-            lengths = _lengths_from_attention_mask(item.get("attention_mask"), ids.shape[0], ids.shape[1])
-            row_lengths = lengths.tolist() if lengths is not None else [ids.shape[1]] * ids.shape[0]
+            item_lengths = item.get("lengths")
+            if item_lengths is not None:
+                cpu_len: Tensor | None = _validate_lengths(item_lengths, ids.shape[0], ids.shape[1])
+            elif item.get("attention_mask") is not None:
+                mask_len = _lengths_from_attention_mask(item.get("attention_mask"), ids.shape[0], ids.shape[1])
+                cpu_len = mask_len.to(device="cpu") if mask_len is not None else None
+            else:
+                cpu_len = None
+            row_lengths = cpu_len.tolist() if cpu_len is not None else [ids.shape[1]] * ids.shape[0]
             lengths_and_heads.extend((int(length), fp.num_attention_heads) for length in row_lengths)
+            prepared.append((item, cpu_len))
 
         trainer.begin_step(planned_counts=eligibility_counts(lengths_and_heads, trainer.bundle.config))
         try:
-            for item in items:
+            for item, cpu_len in prepared:
                 self.distill_microbatch(
                     model,
                     trainer,
-                    item["input_ids"],
-                    attention_mask=item.get("attention_mask"),
+                    item["input_ids"],  # type: ignore[arg-type]
+                    lengths=cpu_len,
                     position_ids=item.get("position_ids"),
+                    timing=timing,
                 )
         except Exception:
             trainer.abort_step()

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from math import sqrt
+from typing import Any
 
 import pytest
 import torch
@@ -539,3 +540,83 @@ def test_attention_mask_validation_and_hook_cleanup() -> None:
         assert not attn._forward_hooks
         assert not attn.q_norm._forward_hooks
         assert not attn.k_norm._forward_hooks
+
+def test_capture_skips_lm_head_and_mask_caches_rope_and_matches_inverse_rope() -> None:
+    model = _build_tiny_qwen3(seed=6, dtype=torch.float64)
+    adapter = Qwen3Adapter()
+    # C=2 < R=4 exercises the inverse-RoPE fast path at level 1.
+    cfg = ZHAConfig(chunk_size=2, depth=2, num_references=4, p=0.95)
+    tokens = torch.randint(0, model.config.vocab_size, (2, 12))
+    mask = torch.tensor([[1] * 12, [1] * 9 + [0] * 3], dtype=torch.long)
+    lengths = torch.tensor([12, 9], dtype=torch.long)
+    tokens_alt_pad = tokens.clone()
+    tokens_alt_pad[1, 9:] = (tokens_alt_pad[1, 9:] + 7) % model.config.vocab_size
+
+    seen_masks: list[Tensor | None] = []
+    orig_backbone_fwd = model.model.forward
+
+    def spy_backbone(*args: Any, **kwargs: Any) -> Tensor:
+        seen_masks.append(kwargs.get("attention_mask"))
+        return orig_backbone_fwd(*args, **kwargs)
+
+    rope_calls = 0
+    orig_rope_fwd = model.model.rotary_emb.forward
+
+    def spy_rope(*args: Any, **kwargs: Any) -> tuple[Tensor, Tensor]:
+        nonlocal rope_calls
+        rope_calls += 1
+        return orig_rope_fwd(*args, **kwargs)
+
+    def forbid_lm_head(*args: Any, **kwargs: Any) -> Tensor:
+        raise AssertionError("lm_head must not be called during Q/K capture or distillation")
+
+    model.model.forward = spy_backbone  # type: ignore[method-assign]
+    model.model.rotary_emb.forward = spy_rope  # type: ignore[method-assign]
+    model.lm_head.forward = forbid_lm_head  # type: ignore[method-assign]
+
+    adapter.collect_pre_rope_queries(model, tokens, attention_mask=mask)
+    assert seen_masks == [None]
+
+    base_bundle = adapter.create_bundle(model, cfg, dtype=torch.float64)
+    plain_bundle = adapter.create_bundle(model, cfg, dtype=torch.float64)
+    alt_bundle = adapter.create_bundle(model, cfg, dtype=torch.float64)
+    with torch.no_grad():
+        for idx in base_bundle.layer_indices:
+            w = base_bundle.router_for(idx).reference_queries
+            plain_bundle.router_for(idx).reference_queries.copy_(w)
+            alt_bundle.router_for(idx).reference_queries.copy_(w)
+
+    qwen_rotate = adapter.make_rotate_queries(model)
+    plain_rotate = lambda q, pos: qwen_rotate(q, pos)  # strips _inverse_rotate and _rotary_emb
+    tcfg = TrainingConfig(steps=4, warmup_steps=1, query_tile_size=4, key_tile_size=4, node_tile_size=2)
+    trainer_fast = MultiLayerReferenceTrainer(base_bundle, tcfg, rotate_queries=qwen_rotate)
+    trainer_plain = MultiLayerReferenceTrainer(plain_bundle, tcfg, rotate_queries=plain_rotate)
+    trainer_alt = MultiLayerReferenceTrainer(alt_bundle, tcfg, rotate_queries=qwen_rotate)
+
+    rope_calls = 0
+    seen_masks.clear()
+    m_fast = adapter.distill_step(model, trainer_fast, [{"input_ids": tokens, "attention_mask": mask}])
+    # 1 call from backbone.forward + 1 cached table call shared across all layers, levels, and tree rebuild.
+    assert rope_calls == 2
+    assert seen_masks == [None]
+
+    m_plain = adapter.distill_step(model, trainer_plain, [{"input_ids": tokens, "lengths": lengths}])
+    m_alt = adapter.distill_step(model, trainer_alt, [{"input_ids": tokens_alt_pad, "lengths": lengths}])
+    torch.testing.assert_close(m_fast.mean_loss, m_plain.mean_loss, atol=1e-12, rtol=1e-10)
+    torch.testing.assert_close(m_alt.mean_loss, m_plain.mean_loss, atol=1e-12, rtol=1e-10)
+    for idx in base_bundle.layer_indices:
+        torch.testing.assert_close(
+            base_bundle.router_for(idx).reference_queries,
+            plain_bundle.router_for(idx).reference_queries,
+            atol=1e-10,
+            rtol=1e-8,
+        )
+        torch.testing.assert_close(
+            alt_bundle.router_for(idx).reference_queries,
+            plain_bundle.router_for(idx).reference_queries,
+            atol=1e-10,
+            rtol=1e-8,
+        )
+
+    with pytest.raises(ValueError, match="not both"):
+        adapter.stream_layer_qk(model, tokens, lambda _i, _b: None, attention_mask=mask, lengths=lengths)
