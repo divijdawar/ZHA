@@ -205,6 +205,9 @@ def run_training(
         torch.cuda.manual_seed_all(seed)
 
     input_device = _model_input_device(model)
+    if input_device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
     bundle = adapter.create_bundle(model, zha_config, dtype=ref_dtype)
     trainer = MultiLayerReferenceTrainer(bundle, train_config, rotate_queries=adapter.make_rotate_queries(model))
 
@@ -247,6 +250,7 @@ def run_training(
             "resumed_from": str(resume_path) if resume_path is not None else None,
             "parity_check": parity_result,
             "hardware": _hardware_info(input_device),
+            "tf32_enabled": bool(torch.backends.cuda.matmul.allow_tf32) if input_device.type == "cuda" else False,
             "extra": manifest_extra or {},
         },
         manifest_path,

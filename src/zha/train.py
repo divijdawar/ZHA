@@ -171,31 +171,31 @@ def _head_groups(
     return groups, torch.tensor(order, device=device).argsort(), None
 
 def _teacher_leaf_logits(
-    queries: Tensor,
-    q_grouped: Tensor | None,
-    query_groups: tuple[tuple[int, Tensor, Tensor], ...],
+    q_scaled: Tensor,
+    q_grouped_mm: Tensor | None,
+    query_groups: tuple[tuple[int, Tensor, Tensor, Tensor], ...],
     restore: Tensor | None,
-    keys: Tensor,
+    keys_mm: Tensor,
+    keys_sink: Tensor,
     query_ids: Tensor,
     query_first: int,
     end: int,
     chunk_size: int,
     key_tile_size: int,
     group_size: int | None,
+    acc_dtype: torch.dtype,
 ) -> tuple[Tensor, Tensor]:
-    batch_size, heads, q_len, dim = queries.shape
-    kv_heads = keys.shape[1]
-    scale = 1.0 / sqrt(dim)
+    batch_size, heads, q_len, dim = q_scaled.shape
+    kv_heads = keys_mm.shape[1]
     if group_size is not None:
-        assert q_grouped is not None
         sink = (
-            q_grouped.view(batch_size, kv_heads, group_size, q_len, dim) * keys[:, :, None, :1, :]
-        ).sum(-1, keepdim=True).reshape(batch_size, heads, q_len, 1) * scale
+            q_scaled.view(batch_size, kv_heads, group_size, q_len, dim) * keys_sink[:, :, None, :, :]
+        ).sum(-1, keepdim=True).reshape(batch_size, heads, q_len, 1)
     else:
         assert restore is not None
         sink_parts = [
-            (q_grp * keys[:, kv, :1][:, None]).sum(-1, keepdim=True) * scale
-            for kv, _, q_grp in query_groups
+            (q_grp * keys_sink[:, kv][:, None]).sum(-1, keepdim=True)
+            for kv, _, q_grp, _ in query_groups
         ]
         sink = torch.cat(sink_parts, dim=1).index_select(1, restore)
 
@@ -204,48 +204,51 @@ def _teacher_leaf_logits(
     for first in range(1, end, tile_width):
         stop = min(first + tile_width, end)
         tile_len = stop - first
-        tile_k = keys[:, :, first:stop]
+        tile_k = keys_mm[:, :, first:stop]
         if group_size is not None:
-            assert q_grouped is not None
+            assert q_grouped_mm is not None
             k_flat = tile_k.reshape(batch_size * kv_heads, tile_len, dim)
-            logits = torch.matmul(q_grouped, k_flat.transpose(-1, -2)).reshape(batch_size, heads, q_len, tile_len) * scale
+            logits = torch.matmul(q_grouped_mm, k_flat.transpose(-1, -2)).to(acc_dtype).reshape(
+                batch_size, heads, q_len, tile_len,
+            )
         else:
             assert restore is not None
             parts = [
-                torch.matmul(q_grp.reshape(batch_size, -1, dim), tile_k[:, kv].transpose(-1, -2)).view(
+                torch.matmul(q_flat_mm, tile_k[:, kv].transpose(-1, -2)).to(acc_dtype).view(
                     batch_size, q_grp.shape[1], q_len, tile_len,
-                ) * scale
-                for kv, _, q_grp in query_groups
+                )
+                for kv, _, q_grp, q_flat_mm in query_groups
             ]
             logits = torch.cat(parts, dim=1).index_select(1, restore)
         if stop > query_first + 1:
-            logits = logits.masked_fill(torch.arange(first, stop, device=keys.device) > query_ids[:, None], -torch.inf)
+            logits = logits.masked_fill(torch.arange(first, stop, device=keys_mm.device) > query_ids[:, None], -torch.inf)
         leaves.append(_pool_log_mass(logits, chunk_size))
     return sink, torch.cat(leaves, dim=-1)
 
 def _score_nodes_blocks(
-    q_flat: Tensor,
+    q_flat_mm: Tensor,
     keys: Tensor,
     biases: Tensor,
     complete: int,
     node_tile_size: int,
     group_size: int,
     q_len: int,
+    acc_dtype: torch.dtype,
     *,
     return_argmax: bool,
 ) -> tuple[Tensor, list[tuple[int, int, Tensor]]]:
-    """Score [M, N, R, D] summary nodes against [M, G * Q, D] queries in blocks."""
+    """Score [M, N, R, D] summary nodes against pre-scaled [M, G * Q, D] queries in blocks."""
     m, _, num_refs, dim = keys.shape
-    scale = 1.0 / sqrt(dim)
+    mm_dtype = q_flat_mm.dtype
     idx_dtype = torch.uint8 if num_refs <= 256 else torch.int64
     max_blocks: list[Tensor] = []
     argmax_blocks: list[tuple[int, int, Tensor]] = []
     for b_start in range(0, complete, node_tile_size):
         b_end = min(b_start + node_tile_size, complete)
         n_blk = b_end - b_start
-        k_blk = keys[:, b_start:b_end].to(q_flat.dtype).reshape(m, n_blk * num_refs, dim)
-        b_blk = biases[:, b_start:b_end].to(q_flat.dtype)
-        ref_logits = (torch.matmul(q_flat, k_blk.transpose(-1, -2)) * scale).view(
+        k_blk = keys[:, b_start:b_end].to(mm_dtype).reshape(m, n_blk * num_refs, dim)
+        b_blk = biases[:, b_start:b_end].to(acc_dtype)
+        ref_logits = torch.matmul(q_flat_mm, k_blk.transpose(-1, -2)).to(acc_dtype).view(
             m, group_size, q_len, n_blk, num_refs,
         ) + b_blk[:, None, None]
         if return_argmax:
@@ -258,32 +261,34 @@ def _score_nodes_blocks(
     return scores, argmax_blocks
 
 def _accumulate_group_grads(
-    q_flat: Tensor,
+    q_flat_mm: Tensor,
     d_pred: Tensor,
     argmax_blocks: list[tuple[int, int, Tensor]],
     grad_k: Tensor,
     grad_b: Tensor,
+    level_scale: float,
 ) -> None:
-    """Accumulate analytical summary key/bias gradients for [M, G, Q, N] d_pred."""
+    """Accumulate analytical summary key/bias gradients from unscaled [M, G, Q, N] d_pred."""
     m, group_size, q_len, _ = d_pred.shape
     num_refs, dim = grad_k.shape[2], grad_k.shape[3]
-    scale = 1.0 / sqrt(dim)
+    mm_dtype = q_flat_mm.dtype
+    acc_dtype = d_pred.dtype
     for b_start, b_end, blk_idx in argmax_blocks:
         n_blk = b_end - b_start
         d_blk = d_pred[..., b_start:b_end]
         if num_refs == 1:
             d_ref = d_blk.unsqueeze(-1)
         else:
-            d_ref = torch.zeros((m, group_size, q_len, n_blk, num_refs), device=d_pred.device, dtype=d_pred.dtype)
+            d_ref = torch.zeros((m, group_size, q_len, n_blk, num_refs), device=d_pred.device, dtype=acc_dtype)
             d_ref.scatter_(-1, blk_idx.to(torch.int64).unsqueeze(-1), d_blk.unsqueeze(-1))
-        grad_b[:, b_start:b_end].add_(d_ref.sum(dim=(1, 2)))
-        d_ref_flat = d_ref.reshape(m, group_size * q_len, n_blk * num_refs)
-        grad_k_blk = torch.matmul(d_ref_flat.transpose(1, 2), q_flat) * scale
-        grad_k[:, b_start:b_end].add_(grad_k_blk.view(m, n_blk, num_refs, dim))
+        grad_b[:, b_start:b_end].add_(d_ref.sum(dim=(1, 2)), alpha=level_scale)
+        d_ref_flat = d_ref.reshape(m, group_size * q_len, n_blk * num_refs).to(mm_dtype)
+        grad_k_blk = torch.matmul(d_ref_flat.transpose(1, 2), q_flat_mm).to(acc_dtype)
+        grad_k[:, b_start:b_end].add_(grad_k_blk.view(m, n_blk, num_refs, dim), alpha=level_scale)
 
 def _level_kl(
-    q_grouped: Tensor | None,
-    query_groups: tuple[tuple[int, Tensor, Tensor], ...],
+    q_grouped_mm: Tensor | None,
+    query_groups: tuple[tuple[int, Tensor, Tensor, Tensor], ...],
     restore: Tensor | None,
     batch_size: int,
     kv_heads: int,
@@ -304,6 +309,7 @@ def _level_kl(
 ) -> Tensor:
     """Compute per-level KL; when level_scale is set, also accumulate analytical grads."""
     analytical = level_scale is not None
+    acc_dtype = sink.dtype
     complete = (end - 2) // width
     visible_chunks = (query_ids - 1) // width
     summarized = torch.arange(masses.shape[-1], device=masses.device) < visible_chunks[:, None]
@@ -313,17 +319,17 @@ def _level_kl(
     teacher_log = torch.cat((sink, teacher_mid, tail), dim=-1).log_softmax(dim=-1)
     teacher_prob = teacher_log.exp()
 
-    dim = level_keys.shape[-1]
     if group_size is not None:
-        assert q_grouped is not None
+        assert q_grouped_mm is not None
         scores, argmax_blocks = _score_nodes_blocks(
-            q_grouped,
+            q_grouped_mm,
             level_keys.flatten(0, 1),
             level_biases.flatten(0, 1),
             complete,
             node_tile_size,
             group_size,
             q_len,
+            acc_dtype,
             return_argmax=analytical,
         )
         predicted_mid = scores.reshape(batch_size, kv_heads * group_size, q_len, complete)
@@ -331,22 +337,21 @@ def _level_kl(
         assert restore is not None
         group_scores: list[Tensor] = []
         group_state: list[tuple[int, Tensor, Tensor, list[tuple[int, int, Tensor]]]] = []
-        for kv, head_ids, q_grp in query_groups:
-            g = q_grp.shape[1]
-            q_flat = q_grp.reshape(batch_size, g * q_len, dim)
+        for kv, head_ids, q_grp, q_flat_mm in query_groups:
             scores, blocks = _score_nodes_blocks(
-                q_flat,
+                q_flat_mm,
                 level_keys[:, kv],
                 level_biases[:, kv],
                 complete,
                 node_tile_size,
-                g,
+                q_grp.shape[1],
                 q_len,
+                acc_dtype,
                 return_argmax=analytical,
             )
             group_scores.append(scores)
             if analytical:
-                group_state.append((kv, head_ids, q_flat, blocks))
+                group_state.append((kv, head_ids, q_flat_mm, blocks))
         predicted_mid = torch.cat(group_scores, dim=1).index_select(1, restore)
 
     predicted_mid = predicted_mid.masked_fill(~vis_mask, -torch.inf)
@@ -359,25 +364,29 @@ def _level_kl(
 
     if analytical:
         assert grad_k is not None and grad_b is not None and level_scale is not None
-        d_pred = (predicted_log[..., 1:-1].exp() - teacher_prob[..., 1:-1]) * level_scale
-        d_pred = d_pred.masked_fill(~(eligible[:, None] & vis_mask), 0.0)
+        # Keep d_pred unscaled before low-precision matmul to avoid underflow; apply level_scale in FP32 add_.
+        d_pred = (predicted_log[..., 1:-1].exp() - teacher_prob[..., 1:-1]).masked_fill(
+            ~(eligible[:, None] & vis_mask), 0.0,
+        )
         if group_size is not None:
-            assert q_grouped is not None
+            assert q_grouped_mm is not None
             _accumulate_group_grads(
-                q_grouped,
+                q_grouped_mm,
                 d_pred.reshape(batch_size * kv_heads, group_size, q_len, complete),
                 argmax_blocks,
                 grad_k.view(batch_size * kv_heads, *grad_k.shape[2:]),
                 grad_b.view(batch_size * kv_heads, *grad_b.shape[2:]),
+                level_scale,
             )
         else:
-            for kv, head_ids, q_flat, blocks in group_state:
+            for kv, head_ids, q_flat_mm, blocks in group_state:
                 _accumulate_group_grads(
-                    q_flat,
+                    q_flat_mm,
                     d_pred.index_select(1, head_ids),
                     blocks,
                     grad_k[:, kv],
                     grad_b[:, kv],
+                    level_scale,
                 )
     return loss
 
@@ -392,16 +401,26 @@ def _document_sums(
     """Compute per-level KL sums; with scales, accumulate exact summary grads analytically."""
     references = router.reference_queries
     device = references.device
-    q, k = _training_input(doc.queries, device), _training_input(doc.keys, device)
-    batch_size, heads, length, dim = q.shape
-    dtype = torch.float64 if torch.float64 in (q.dtype, k.dtype, references.dtype) else torch.float32
+    q_in, k_in = _training_input(doc.queries, device), _training_input(doc.keys, device)
+    batch_size, heads, length, dim = q_in.shape
+    dtype = torch.float64 if torch.float64 in (q_in.dtype, k_in.dtype, references.dtype) else torch.float32
+    use_bf16_mm = (
+        dtype == torch.float32
+        and q_in.dtype == torch.bfloat16
+        and k_in.dtype == torch.bfloat16
+        and (scales is not None or not torch.is_grad_enabled())
+    )
+    mm_dtype = torch.bfloat16 if use_bf16_mm else dtype
+
     positions = _training_input(doc.positions, device) if doc.positions is not None else None
     groups, restore, group_size = _head_groups(doc.head_to_kv, heads, router.kv_heads, device)
-    state = router.build_tree(k, positions, rotate_queries=rotate_queries)
+    state = router.build_tree(k_in, positions, rotate_queries=rotate_queries)
 
     chunk_size, kv_heads = state.chunk_size, router.kv_heads
+    scale = 1.0 / sqrt(dim)
     sums = [torch.zeros((), device=device, dtype=dtype) for _ in range(router.config.depth)]
-    q, k = q.to(dtype), k.to(dtype)
+    k_mm = k_in if k_in.dtype == mm_dtype else k_in.to(mm_dtype)
+    k_sink = k_in[:, :, :1].to(dtype)
 
     if scales is not None:
         level_pairs = [(level.keys.detach().to(dtype), level.biases.detach().to(dtype)) for level in state.levels]
@@ -415,18 +434,26 @@ def _document_sums(
     with torch.no_grad() if scales is not None else nullcontext():
         for first in range(chunk_size + 1, length, config.query_tile_size):
             end = min(first + config.query_tile_size, length)
-            queries = q[:, :, first:end]
+            q_scaled = q_in[:, :, first:end].to(dtype) * scale
             q_len = end - first
             if group_size is not None:
-                q_grouped = queries.reshape(batch_size * kv_heads, group_size * q_len, dim)
-                query_groups: tuple[tuple[int, Tensor, Tensor], ...] = ()
+                q_grouped_mm = q_scaled.to(mm_dtype).reshape(batch_size * kv_heads, group_size * q_len, dim)
+                query_groups: tuple[tuple[int, Tensor, Tensor, Tensor], ...] = ()
             else:
-                q_grouped = None
-                query_groups = tuple((kv, head_ids, queries.index_select(1, head_ids)) for kv, head_ids in groups)
+                q_grouped_mm = None
+                query_groups = tuple(
+                    (
+                        kv,
+                        head_ids,
+                        q_grp := q_scaled.index_select(1, head_ids),
+                        q_grp.to(mm_dtype).reshape(batch_size, q_grp.shape[1] * q_len, dim),
+                    )
+                    for kv, head_ids in groups
+                )
             query_ids = torch.arange(first, end, device=device)
             sink, masses = _teacher_leaf_logits(
-                queries, q_grouped, query_groups, restore, k, query_ids, first, end,
-                chunk_size, config.key_tile_size, group_size,
+                q_scaled, q_grouped_mm, query_groups, restore, k_mm, k_sink, query_ids, first, end,
+                chunk_size, config.key_tile_size, group_size, dtype,
             )
             for index, (lk, lb) in enumerate(level_pairs):
                 width = chunk_size ** (index + 1)
@@ -437,7 +464,7 @@ def _document_sums(
                 if scales is not None:
                     touched[index] = True
                 sums[index] = sums[index] + _level_kl(
-                    q_grouped, query_groups, restore, batch_size, kv_heads, group_size, q_len,
+                    q_grouped_mm, query_groups, restore, batch_size, kv_heads, group_size, q_len,
                     lk, lb, sink, masses, query_ids, end, width, config.node_tile_size,
                     grad_k=grad_ks[index] if scales is not None else None,
                     grad_b=grad_bs[index] if scales is not None else None,
@@ -624,8 +651,3 @@ class ReferenceTrainer:
         if device.type == "cuda" and payload["cuda_rng"] is not None:
             torch.cuda.set_rng_state(payload["cuda_rng"], device)
         return payload["data_state"]
-
-if __name__ == "__main__":
-    from .train_cli import main
-
-    main()

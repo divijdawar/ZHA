@@ -1,49 +1,36 @@
 # ZHA
 
-## Train reference queries from captures
+PyTorch implementation of **Zyphra Hierarchical Attention** ([arXiv:2610.42112v2](https://arxiv.org/html/2610.42112v2)).
 
-The trainer consumes attention-input Q/K tensors from a caller-provided frozen
-teacher. Save each capture with **torch.save** as a dictionary containing
-**queries** of shape **[B,Hq,T,D]** and **keys** of shape **[B,Hkv,T,D]**. An optional
-integer **lengths** vector of shape **[B]** excludes right padding. Each row
-contains a single document. The optional **head_to_kv** vector of shape **[Hq]**
-sets an explicit query-head to KV-head map.
+## Train `Qwen/Qwen3-4B-Instruct-2507` Routers
 
-For plain scaled dot-product attention, use a JSON manifest for each split.
-Capture paths resolve relative to the manifest. Include the model revision and
-layer identifier, plus the valid length of each row and the query head count
-of each capture.
-
-~~~json
-{
-  "model_revision": "teacher@revision",
-  "layer": "23",
-  "captures": [
-    {"path": "capture-000.pt", "valid_lengths": [2048], "query_heads": 32}
-  ]
-}
-~~~
+Requires `transformers>=4.51.0`, `datasets`, and `accelerate` in addition to PyTorch.
 
 ~~~sh
-PYTHONPATH=src uv run --locked python -m zha.train \
-  --train captures/train.json --validation captures/validation.json \
-  --device cuda --chunk-size 256 --depth 1 --references 16 \
-  --checkpoint references.pt --steps 100 --tokens-per-update 524288
+# Fast 2K synthetic smoke test
+PYTHONPATH=src:. python examples/train_qwen3_4b.py \
+  --mode smoke --preset qwen3_4b_wide --mixture synthetic \
+  --output-dir runs/smoke
+
+# 8K pilot on the paper-correlated mid-training mixture
+# (FineWeb-Edu + PG-19 + OpenMathReasoning + rStar-Coder)
+PYTHONPATH=src:. python examples/train_qwen3_4b.py \
+  --mode pilot --preset qwen3_4b_wide --mixture paper_midtrain \
+  --microbatch-size 4 --output-dir runs/qwen3_4b_wide_pilot
+
+# Full 32K paper recipe (1,900 updates, ~1B tokens)
+PYTHONPATH=src:. python examples/train_qwen3_4b.py \
+  --mode paper --preset qwen3_4b_deep --mixture paper_midtrain \
+  --output-dir runs/qwen3_4b_deep_32k
 ~~~
 
-Updates consume whole captures until the valid-token target or the end of
-the manifest. The default is one epoch. Use **--epochs** to repeat the dataset
-explicitly. The CLI loads one capture at a time, logs actual and cumulative
-valid-token counts, and saves the next cursor after each optimizer update.
-Repeat the command with **--resume** and the same manifest and schedule.
+Resume any interrupted run with `--resume <output-dir>/trainer_latest.pt`.
 
-**--node-tile-size** bounds the number of student nodes scored at once.
-**--key-tile-size** controls teacher keys. Unobserved levels appear as
-**null** in the JSON logs.
+## Model-Independent Python Distillation API
 
-For RoPE, use the Python API with a reference-rotation callback. Supply Q/K
-after the teacher's native normalization and positional encoding, plus its
-native **positions** in each **AttentionBatch**.
+For custom models or single-layer distillation, pass post-norm, post-RoPE `Q/K`
+tensors along with native `positions` and the backbone's reference-rotation
+callback:
 
 ~~~python
 from zha import ZHA, ZHAConfig
@@ -54,9 +41,12 @@ trainer = ReferenceTrainer(router, TrainingConfig(), rotate_queries=rotate_refer
 metrics = trainer.step([AttentionBatch(queries, keys, lengths=lengths, positions=positions)])
 ~~~
 
-The chunk objective uses real token zero as an exact sink bucket and pools
-the visible current chunk exactly. Each eligible level is normalized over
-its query heads and positions across the update. The trainer uses the native
-scaled dot-product objective. Architectures with additive attention logits
-or a virtual sink need a score adapter before their captures can be used for
-native-attention distillation.
+The chunk objective uses real token zero as an exact sink bucket and pools the
+visible current chunk exactly. Each eligible level is normalized over its query
+heads and positions across the update.
+
+## Tests
+
+~~~sh
+env -u PYTHONPATH uv run --locked python -m pytest -q -rs
+~~~

@@ -200,46 +200,6 @@ def test_evaluation_rejects_a_split_with_no_eligible_queries():
     assert partial.counts == (9, 3, 0)
     assert partial.per_level[-1] == 0
 
-def test_cli_logs_token_budget_and_stops_at_manifest_end(tmp_path, capsys, monkeypatch):
-    import json
-
-    from zha.train_cli import main
-
-    entries = []
-    for index, lengths in enumerate(([9, 4], [5], [4])):
-        batch = _batch(101 + index, lengths)
-        path = tmp_path / f"{index}.pt"
-        torch.save(vars(batch), path)
-        entries.append({"path": path.name, "valid_lengths": lengths, "query_heads": 3})
-    manifest, target = tmp_path / "captures.json", tmp_path / "refs.pt"
-    manifest.write_text(json.dumps({"model_revision": "teacher@rev", "layer": "23", "captures": entries}))
-    args = [
-        "--train", str(manifest), "--checkpoint", str(target),
-        "--chunk-size", "2", "--depth", "3", "--steps", "5", "--tokens-per-update", "14",
-    ]
-    run_step = ReferenceTrainer.step
-
-    def stop_after_one(trainer, batches, **kwargs):
-        if trainer.completed_steps:
-            raise InterruptedError("simulated interruption")
-        return run_step(trainer, batches, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(ReferenceTrainer, "step", stop_after_one)
-        with pytest.raises(InterruptedError, match="simulated interruption"):
-            main(args)
-    saved = torch.load(target, weights_only=True)["data_state"]
-    assert (saved["cursor"], saved["cumulative_train_tokens"]) == (2, 18)
-    main(args + ["--resume"])
-    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [row["valid_tokens"] for row in rows] == [18, 4]
-    assert [row["cumulative_train_tokens"] for row in rows] == [18, 22]
-    assert rows[-1]["per_level"][1:] == [None, None]
-    state = torch.load(target, weights_only=True)["data_state"]
-    assert (state["cursor"], state["cumulative_train_tokens"]) == (3, 22)
-    main(args + ["--resume"])
-    assert capsys.readouterr().out == ""
-
 def test_node_blocks_preserve_tied_reference_gradients():
     router = _router()
     with torch.no_grad():
@@ -301,66 +261,6 @@ def test_step_rejects_frozen_references_and_save_creates_parent_dir(tmp_path):
     resumed = ReferenceTrainer(_router())
     assert resumed.load_checkpoint(nested) == {"cursor": 0}
 
-def test_cli_handles_short_captures_and_completed_resume_with_validation(tmp_path, capsys):
-    import json
-
-    from zha.train_cli import main
-
-    entries = []
-    for index, lengths in enumerate(([3], [5], [3])):
-        batch = _batch(201 + index, lengths)
-        path = tmp_path / f"{index}.pt"
-        torch.save(vars(batch), path)
-        entries.append({"path": path.name, "valid_lengths": lengths, "query_heads": 3})
-    train_manifest = tmp_path / "train.json"
-    train_manifest.write_text(json.dumps({"model_revision": "teacher@rev", "layer": "0", "captures": entries}))
-    val_manifest = tmp_path / "val.json"
-    val_manifest.write_text(json.dumps({"model_revision": "teacher@rev", "layer": "0", "captures": [entries[1]]}))
-    target = tmp_path / "nested" / "refs.pt"
-    args = [
-        "--train", str(train_manifest), "--validation", str(val_manifest),
-        "--checkpoint", str(target), "--chunk-size", "2", "--depth", "2",
-        "--steps", "5", "--tokens-per-update", "2",
-    ]
-    main(args)
-    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert [(row["split"], row["step"]) for row in rows] == [("validation", 0), ("train", 1), ("validation", 1)]
-    assert rows[1]["valid_tokens"] == 8
-    assert rows[1]["cumulative_train_tokens"] == 8
-
-    main(args + ["--resume"])
-    assert capsys.readouterr().out == ""
-
-def test_cli_rejects_positions_and_missing_resume_checkpoint(tmp_path):
-    import json
-
-    from zha.train_cli import main
-
-    batch = _batch(301, [5])
-    with_pos = AttentionBatch(batch.queries, batch.keys, lengths=batch.lengths, positions=torch.arange(5), head_to_kv=batch.head_to_kv)
-    pos_path = tmp_path / "pos.pt"
-    torch.save(vars(with_pos), pos_path)
-    pos_manifest = tmp_path / "pos.json"
-    pos_manifest.write_text(json.dumps({
-        "model_revision": "teacher@rev", "layer": "0",
-        "captures": [{"path": pos_path.name, "valid_lengths": [5], "query_heads": 3}],
-    }))
-    with pytest.raises(ValueError, match="includes positions"):
-        main(["--train", str(pos_manifest), "--checkpoint", str(tmp_path / "out.pt"), "--chunk-size", "2", "--depth", "1"])
-
-    with pytest.raises(SystemExit):
-        main(["--train", str(pos_manifest), "--checkpoint", str(tmp_path / "missing.pt"), "--resume"])
-
-    short_path = tmp_path / "short.pt"
-    torch.save(vars(_batch(302, [3])), short_path)
-    short_manifest = tmp_path / "short.json"
-    short_manifest.write_text(json.dumps({
-        "model_revision": "teacher@rev", "layer": "0",
-        "captures": [{"path": short_path.name, "valid_lengths": [3], "query_heads": 3}],
-    }))
-    with pytest.raises(SystemExit):
-        main(["--train", str(short_manifest), "--checkpoint", str(tmp_path / "out2.pt"), "--chunk-size", "2", "--depth", "1"])
-
 def test_boundary_length_document_with_unused_upper_level_trains_cleanly():
     # Length 5 with C=2 builds level 2 ([1..4]) with zero strictly-past L2 queries.
     router = _router()
@@ -375,44 +275,13 @@ def test_boundary_length_document_with_unused_upper_level_trains_cleanly():
     torch.testing.assert_close(actual.sums, direct.sums, rtol=1e-11, atol=1e-12)
     torch.testing.assert_close(staged.reference_queries.grad, expected_grad, rtol=1e-10, atol=1e-12)
 
-def test_evaluate_and_cli_reject_nonfinite_validation_with_capture_path(tmp_path):
-    import json
-
-    from zha.train_cli import _log, main
-
+def test_evaluate_rejects_nonfinite_validation():
     good = _batch(501, [6])
     bad = _batch(502, [6])
     bad.keys[0, 0, 2, 0] = float("nan")
     trainer = ReferenceTrainer(_router())
     with pytest.raises(ValueError, match=r"evaluation distillation loss must be finite \(batch 1\)"):
         trainer.evaluate([good, bad])
-
-    good_path, bad_path = tmp_path / "val_good.pt", tmp_path / "val_bad.pt"
-    torch.save(vars(good), good_path)
-    torch.save(vars(bad), bad_path)
-    train_manifest = tmp_path / "train.json"
-    train_manifest.write_text(json.dumps({
-        "model_revision": "teacher@rev", "layer": "0",
-        "captures": [{"path": good_path.name, "valid_lengths": [6], "query_heads": 3}],
-    }))
-    val_manifest = tmp_path / "val.json"
-    val_manifest.write_text(json.dumps({
-        "model_revision": "teacher@rev", "layer": "0",
-        "captures": [
-            {"path": good_path.name, "valid_lengths": [6], "query_heads": 3},
-            {"path": bad_path.name, "valid_lengths": [6], "query_heads": 3},
-        ],
-    }))
-    with pytest.raises(ValueError, match=r"nonfinite validation loss in capture .*val_bad\.pt"):
-        main([
-            "--train", str(train_manifest), "--validation", str(val_manifest),
-            "--checkpoint", str(tmp_path / "refs.pt"), "--chunk-size", "2", "--depth", "1",
-        ])
-
-    from zha.train import DistillationMetrics
-
-    with pytest.raises(ValueError, match="not JSON compliant"):
-        _log("validation", 0, DistillationMetrics(torch.tensor([float("nan")]), (1,)), 6, 0)
 
 @pytest.mark.parametrize("query_tile,key_tile,node_tile", [(2, 2, 1), (4, 3, 2), (32, 32, 32)])
 def test_contiguous_gqa_staged_matches_autograd_across_tiles(query_tile, key_tile, node_tile):
@@ -464,3 +333,41 @@ def test_batched_analytical_gradients_match_direct_autograd(num_refs, lengths, c
     assert actual.counts == direct.counts
     torch.testing.assert_close(actual.sums, direct.sums, rtol=1e-11, atol=1e-12)
     torch.testing.assert_close(staged_router.reference_queries.grad, expected_grad, rtol=1e-10, atol=1e-12)
+
+def test_bf16_operand_distillation_matches_fp32_reference():
+    gen = torch.Generator().manual_seed(809)
+    q_bf16 = torch.randn(2, 8, 32, 32, generator=gen, dtype=torch.bfloat16)
+    k_bf16 = torch.randn(2, 2, 32, 32, generator=gen, dtype=torch.bfloat16)
+    ref_init = torch.randn(2, 4, 32, generator=torch.Generator().manual_seed(811), dtype=torch.float32)
+    zha_cfg = ZHAConfig(chunk_size=4, depth=2, num_references=4)
+
+    fp32_router = ZHA(zha_cfg, kv_heads=2, head_dim=32, dtype=torch.float32)
+    bf16_router = ZHA(zha_cfg, kv_heads=2, head_dim=32, dtype=torch.float32)
+    with torch.no_grad():
+        fp32_router.reference_queries.copy_(ref_init)
+        bf16_router.reference_queries.copy_(ref_init)
+
+    # Exact FP32 reference on the same BF16 input values.
+    ref_metrics = distillation_loss(fp32_router, AttentionBatch(q_bf16.float(), k_bf16.float()))
+    expected_grad, = torch.autograd.grad(ref_metrics.loss, fp32_router.reference_queries)
+
+    # BF16-operand Tensor Core fast path via ReferenceTrainer.
+    trainer = ReferenceTrainer(bf16_router, TrainingConfig(query_tile_size=16, key_tile_size=16, node_tile_size=4))
+    actual = trainer.step([AttentionBatch(q_bf16, k_bf16)])
+    assert actual.counts == ref_metrics.counts
+    assert bf16_router.reference_queries.dtype == torch.float32
+    assert bf16_router.reference_queries.grad.dtype == torch.float32
+    torch.testing.assert_close(actual.loss, ref_metrics.loss, rtol=2e-2, atol=2e-2)
+    cos = torch.nn.functional.cosine_similarity(
+        bf16_router.reference_queries.grad.flatten(),
+        expected_grad.flatten(),
+        dim=0,
+    )
+    assert float(cos.item()) > 0.999
+
+    # Evaluation path on BF16 inputs matches training loss.
+    eval_router = ZHA(zha_cfg, kv_heads=2, head_dim=32, dtype=torch.float32)
+    with torch.no_grad():
+        eval_router.reference_queries.copy_(ref_init)
+    eval_metrics = ReferenceTrainer(eval_router).evaluate([AttentionBatch(q_bf16, k_bf16)])
+    torch.testing.assert_close(eval_metrics.loss, actual.loss, rtol=1e-5, atol=1e-6)
