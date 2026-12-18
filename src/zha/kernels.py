@@ -726,21 +726,21 @@ if TRITON_AVAILABLE:
         k_scale,
         HAS_LENGTHS: tl.constexpr,
         SINGLE_REF: tl.constexpr,
-        BLOCK_M: tl.constexpr,
-        BLOCK_N: tl.constexpr,
-        BLOCK_D: tl.constexpr,
+        EVEN_R: tl.constexpr,
         EVEN_D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_NR: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        NODES_PER_BLOCK: tl.constexpr,
+        BLOCK_D: tl.constexpr,
     ):
-        """Accumulate FP32 grad_k and grad_b in place without materializing d_ref in VRAM."""
-        pid_nr = tl.program_id(0)
+        """Accumulate FP32 grad_k and grad_b in place across packed (node, ref) tiles."""
+        pid_n = tl.program_id(0)
         pid_bkv = tl.program_id(1)
-        # Keep all R programs for the same (b, kv, n_tile) adjacent on pid_0 for L2 reuse of Q/scores.
-        pid_r = pid_nr % num_refs
-        pid_n = pid_nr // num_refs
         pid_b = pid_bkv // kv_heads
         pid_kv = pid_bkv - pid_b * kv_heads
 
-        n_start = pid_n * BLOCK_N
+        n_start = pid_n * NODES_PER_BLOCK
         if HAS_LENGTHS:
             row_len = tl.load(lengths_ptr + pid_b).to(tl.int32)
         else:
@@ -751,15 +751,16 @@ if TRITON_AVAILABLE:
         q_stop = tl.minimum(q_len, tl.maximum(0, row_len - query_first))
 
         if q_start < q_stop:
-            offs_n = n_start + tl.arange(0, BLOCK_N)
             offs_d = tl.arange(0, BLOCK_D)
-            mask_n = offs_n < complete
-            acc_k = tl.zeros((BLOCK_N, BLOCK_D), dtype=tl.float32)
-            acc_b = tl.zeros((BLOCK_N,), dtype=tl.float32)
+            offs_r = tl.arange(0, BLOCK_R).to(tl.uint8)
+            offs_nb = tl.arange(0, NODES_PER_BLOCK)
+            n_offs = n_start + offs_nb
+            mask_n = n_offs < complete
+            acc_k = tl.zeros((BLOCK_NR, BLOCK_D), dtype=tl.float32)
+            acc_b = tl.zeros((BLOCK_NR,), dtype=tl.float32)
             log2e = 1.4426950408889634
             pid_b64 = pid_b.to(tl.int64)
             pid_kv64 = pid_kv.to(tl.int64)
-            pid_r64 = pid_r.to(tl.int64)
 
             for g in range(0, group_size):
                 h64 = (pid_kv * group_size + g).to(tl.int64)
@@ -773,41 +774,62 @@ if TRITON_AVAILABLE:
                 for q0 in range(q_start, q_stop, BLOCK_M):
                     offs_m = q0 + tl.arange(0, BLOCK_M)
                     mask_m = offs_m < q_stop
-                    q_pos = query_first + offs_m
-                    vis_chunks = (q_pos - 1) // width
-                    valid = mask_m[:, None] & mask_n[None, :] & (offs_n[None, :] < vis_chunks[:, None])
-                    if SINGLE_REF:
-                        hit = valid
-                    else:
-                        idx = tl.load(a_base + offs_m[:, None] * stride_aq + offs_n[None, :] * stride_an, mask=valid, other=255)
-                        hit = valid & (idx == pid_r.to(tl.uint8))
-
-                    s_val = tl.load(s_base + offs_m[:, None] * stride_sq + offs_n[None, :] * stride_sn, mask=valid, other=-float("inf"))
-                    m_val = tl.load(m_base + offs_m[:, None] * stride_mq + offs_n[None, :] * stride_mn, mask=valid, other=-float("inf"))
-                    t_lse = tl.load(tl_base + offs_m * stride_tlq, mask=mask_m, other=0.0)
-                    p_lse = tl.load(pl_base + offs_m * stride_plq, mask=mask_m, other=0.0)
-                    d_val = tl.exp2((s_val - p_lse[:, None]) * log2e) - tl.exp2((m_val - t_lse[:, None]) * log2e)
-                    d_r = tl.where(hit, d_val, 0.0)
-                    acc_b += tl.sum(d_r, axis=0)
-
                     q_ptrs = q_base + offs_m[:, None] * stride_qt + offs_d[None, :] * stride_qd
                     if EVEN_D:
                         q_blk = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
                     else:
                         q_blk = tl.load(q_ptrs, mask=mask_m[:, None] & (offs_d < head_dim)[None, :], other=0.0)
-                    acc_k = tl.dot(tl.trans(d_r.to(q_blk.dtype)), q_blk, acc=acc_k, out_dtype=tl.float32)
 
-            gb_base = gb_ptr + pid_b64 * stride_gbb + pid_kv64 * stride_gbh + pid_r64 * stride_gbr
-            gb_ptrs = gb_base + offs_n * stride_gbn
-            tl.store(gb_ptrs, tl.load(gb_ptrs, mask=mask_n, other=0.0) + acc_b * level_scale, mask=mask_n)
+                    vis_chunks = (query_first + offs_m - 1) // width
+                    t_lse = tl.load(tl_base + offs_m * stride_tlq, mask=mask_m, other=0.0)
+                    p_lse = tl.load(pl_base + offs_m * stride_plq, mask=mask_m, other=0.0)
 
-            gk_base = gk_ptr + pid_b64 * stride_gkb + pid_kv64 * stride_gkh + pid_r64 * stride_gkr
-            gk_ptrs = gk_base + offs_n[:, None] * stride_gkn + offs_d[None, :] * stride_gkd
+                    if NODES_PER_BLOCK == 1:
+                        valid_m = mask_m & (n_start < vis_chunks)
+                        s_val = tl.load(s_base + offs_m * stride_sq + n_start * stride_sn, mask=valid_m, other=-float("inf"))
+                        m_val = tl.load(m_base + offs_m * stride_mq + n_start * stride_mn, mask=valid_m, other=-float("inf"))
+                        idx = tl.load(a_base + offs_m * stride_aq + n_start * stride_an, mask=valid_m, other=255)
+                        d_val = tl.where(valid_m, tl.exp2((s_val - p_lse) * log2e) - tl.exp2((m_val - t_lse) * log2e), 0.0)
+                        d_nr = tl.where(offs_r[:, None] == idx[None, :], d_val[None, :], 0.0)
+                    elif SINGLE_REF:
+                        valid_mn = mask_m[:, None] & mask_n[None, :] & (n_offs[None, :] < vis_chunks[:, None])
+                        s_val = tl.load(s_base + offs_m[:, None] * stride_sq + n_offs[None, :] * stride_sn, mask=valid_mn, other=-float("inf"))
+                        m_val = tl.load(m_base + offs_m[:, None] * stride_mq + n_offs[None, :] * stride_mn, mask=valid_mn, other=-float("inf"))
+                        d_mn = tl.where(valid_mn, tl.exp2((s_val - p_lse[:, None]) * log2e) - tl.exp2((m_val - t_lse[:, None]) * log2e), 0.0)
+                        d_nr = tl.trans(d_mn)
+                    else:
+                        valid_mn = mask_m[:, None] & mask_n[None, :] & (n_offs[None, :] < vis_chunks[:, None])
+                        s_val = tl.load(s_base + offs_m[:, None] * stride_sq + n_offs[None, :] * stride_sn, mask=valid_mn, other=-float("inf"))
+                        m_val = tl.load(m_base + offs_m[:, None] * stride_mq + n_offs[None, :] * stride_mn, mask=valid_mn, other=-float("inf"))
+                        idx_mn = tl.load(a_base + offs_m[:, None] * stride_aq + n_offs[None, :] * stride_an, mask=valid_mn, other=255)
+                        d_mn = tl.where(valid_mn, tl.exp2((s_val - p_lse[:, None]) * log2e) - tl.exp2((m_val - t_lse[:, None]) * log2e), 0.0)
+                        d_nm = tl.trans(d_mn)
+                        idx_nm = tl.trans(idx_mn)
+                        d_3d = tl.where(idx_nm[:, None, :] == offs_r[None, :, None], d_nm[:, None, :], 0.0)
+                        d_nr = tl.reshape(d_3d, (BLOCK_NR, BLOCK_M))
+
+                    acc_b += tl.sum(d_nr, axis=1)
+                    acc_k = tl.dot(d_nr.to(q_blk.dtype), q_blk, acc=acc_k, out_dtype=tl.float32)
+
+            offs_nr = tl.arange(0, BLOCK_NR)
+            offs_nl = offs_nr // BLOCK_R
+            offs_rl = offs_nr % BLOCK_R
+            n_idx = n_start + offs_nl
+            mask_nr = n_idx < complete
+            if not EVEN_R:
+                mask_nr = mask_nr & (offs_rl < num_refs)
+
+            gb_base = gb_ptr + pid_b64 * stride_gbb + pid_kv64 * stride_gbh
+            gb_ptrs = gb_base + n_idx * stride_gbn + offs_rl * stride_gbr
+            tl.store(gb_ptrs, tl.load(gb_ptrs, mask=mask_nr, other=0.0) + acc_b * level_scale, mask=mask_nr)
+
+            gk_base = gk_ptr + pid_b64 * stride_gkb + pid_kv64 * stride_gkh
+            gk_ptrs = gk_base + n_idx[:, None] * stride_gkn + offs_rl[:, None] * stride_gkr + offs_d[None, :] * stride_gkd
             if EVEN_D:
-                tl.store(gk_ptrs, tl.load(gk_ptrs, mask=mask_n[:, None], other=0.0) + acc_k * k_scale, mask=mask_n[:, None])
+                tl.store(gk_ptrs, tl.load(gk_ptrs, mask=mask_nr[:, None], other=0.0) + acc_k * k_scale, mask=mask_nr[:, None])
             else:
-                mask_nd = mask_n[:, None] & (offs_d < head_dim)[None, :]
-                tl.store(gk_ptrs, tl.load(gk_ptrs, mask=mask_nd, other=0.0) + acc_k * k_scale, mask=mask_nd)
+                mask_nrd = mask_nr[:, None] & (offs_d < head_dim)[None, :]
+                tl.store(gk_ptrs, tl.load(gk_ptrs, mask=mask_nrd, other=0.0) + acc_k * k_scale, mask=mask_nrd)
 
 def triton_teacher_leaf_lse(
     queries: Tensor,
@@ -991,11 +1013,27 @@ def triton_accumulate_node_grads(
         queries = queries.contiguous()
 
     block_d = _next_block_d(head_dim)
-    block_n = 32 if complete <= 128 else 64
-    num_warps = 4 if block_n == 32 else 8
-    num_stages = 2 if block_d <= 128 else 1
-    num_n_blocks = (complete + block_n - 1) // block_n
-    grid = (num_refs * num_n_blocks, batch_size * kv_heads)
+    block_r = 1 if num_refs == 1 else (1 << (num_refs - 1).bit_length())
+    total_bkv = batch_size * kv_heads
+    if block_r == 64:
+        block_nr = 64
+    elif total_bkv * ((complete + (64 // block_r) - 1) // (64 // block_r)) >= 116:
+        block_nr = 64
+    elif total_bkv * ((complete + (32 // block_r) - 1) // (32 // block_r)) >= 58:
+        block_nr = 32
+    else:
+        block_nr = max(16, block_r)
+    if block_d > 128 and block_r <= 32:
+        block_nr = min(block_nr, 32)
+    nodes_per_block = block_nr // block_r
+    if block_d > 128:
+        num_warps = 8 if block_nr >= 32 else 4
+        num_stages = 1
+    else:
+        num_warps = 8 if block_nr == 64 else 4
+        num_stages = 2
+    num_n_blocks = (complete + nodes_per_block - 1) // nodes_per_block
+    grid = (num_n_blocks, total_bkv)
     has_lengths = row_lengths is not None
     lengths_arg = (
         row_lengths.contiguous()
@@ -1018,10 +1056,13 @@ def triton_accumulate_node_grads(
             float(level_scale), float(level_scale * scale),
             HAS_LENGTHS=has_lengths,
             SINGLE_REF=(num_refs == 1),
-            BLOCK_M=_BLOCK_M,
-            BLOCK_N=block_n,
-            BLOCK_D=block_d,
+            EVEN_R=(num_refs == block_r),
             EVEN_D=(head_dim == block_d),
+            BLOCK_M=_BLOCK_M,
+            BLOCK_NR=block_nr,
+            BLOCK_R=block_r,
+            NODES_PER_BLOCK=nodes_per_block,
+            BLOCK_D=block_d,
             num_warps=num_warps,
             num_stages=num_stages,
         )
