@@ -13,6 +13,7 @@ from torch import Tensor
 from torch.nn.functional import pad
 
 from .config import TrainingConfig, ZHAConfig
+from .kernels import can_use_triton_teacher_leaf_lse, triton_teacher_leaf_lse
 from .module import ZHA
 from .tree import RotateQueries
 
@@ -247,7 +248,8 @@ def _teacher_leaf_logits(
             ]
             logits = torch.cat(parts, dim=1).index_select(1, restore)
         if stop > query_first + 1:
-            logits.masked_fill_(all_pos[first:stop] > query_ids[:, None], -torch.inf)
+            diag_start = max(first, query_first + 1)
+            logits[..., diag_start - first :].masked_fill_(all_pos[diag_start:stop] > query_ids[:, None], -torch.inf)
         leaves.append(_pool_log_mass(logits, chunk_size))
     return sink, leaves[0] if len(leaves) == 1 else torch.cat(leaves, dim=-1)
 
@@ -573,8 +575,14 @@ def _document_sums(
         if scales is not None and num_refs > 1
         else None
     )
-    k_mm = k_in if k_in.dtype == mm_dtype else k_in.to(mm_dtype)
-    k_sink = k_in[:, :, :1].to(dtype)
+    streaming = scales is not None or not torch.is_grad_enabled()
+    use_triton_teacher = (
+        streaming
+        and group_size is not None
+        and can_use_triton_teacher_leaf_lse(q_in, k_in, chunk_size, dtype)
+    )
+    k_mm = None if use_triton_teacher else (k_in if k_in.dtype == mm_dtype else k_in.to(mm_dtype))
+    k_sink = None if use_triton_teacher else k_in[:, :, :1].to(dtype)
 
     if scales is not None:
         # Build under no_grad and pre-cast level keys once; rebuild only for the single
@@ -600,31 +608,42 @@ def _document_sums(
         grad_ks = grad_bs = touched = []
 
     with torch.no_grad() if scales is not None else nullcontext():
-        streaming = not torch.is_grad_enabled()
         for first in range(chunk_size + 1, length, config.query_tile_size):
             end = min(first + config.query_tile_size, length)
-            q_scaled = q_in[:, :, first:end].to(dtype) * scale
+            q_tile = q_in[:, :, first:end]
             q_len = end - first
-            if group_size is not None:
-                q_grouped_mm = q_scaled.to(mm_dtype).reshape(batch_size * kv_heads, group_size * q_len, dim)
+            query_ids = all_pos[first:end]
+            if use_triton_teacher:
+                assert group_size is not None
+                sink, masses, teacher_lse = triton_teacher_leaf_lse(
+                    q_tile, k_in, first, end, chunk_size, group_size, scale,
+                )
+                q_grouped_mm: Tensor | None = (q_tile * scale).to(mm_dtype).reshape(
+                    batch_size * kv_heads, group_size * q_len, dim,
+                )
                 query_groups: tuple[tuple[int, Tensor, Tensor, Tensor], ...] = ()
             else:
-                q_grouped_mm = None
-                query_groups = tuple(
-                    (
-                        kv,
-                        head_ids,
-                        q_grp := q_scaled.index_select(1, head_ids),
-                        q_grp.to(mm_dtype).reshape(batch_size, q_grp.shape[1] * q_len, dim),
+                assert k_mm is not None and k_sink is not None
+                q_scaled = q_tile.to(dtype) * scale
+                if group_size is not None:
+                    q_grouped_mm = q_scaled.to(mm_dtype).reshape(batch_size * kv_heads, group_size * q_len, dim)
+                    query_groups = ()
+                else:
+                    q_grouped_mm = None
+                    query_groups = tuple(
+                        (
+                            kv,
+                            head_ids,
+                            q_grp := q_scaled.index_select(1, head_ids),
+                            q_grp.to(mm_dtype).reshape(batch_size, q_grp.shape[1] * q_len, dim),
+                        )
+                        for kv, head_ids in groups
                     )
-                    for kv, head_ids in groups
+                sink, masses = _teacher_leaf_logits(
+                    q_scaled, q_grouped_mm, query_groups, restore, k_mm, k_sink, all_pos, query_ids, first, end,
+                    chunk_size, config.key_tile_size, group_size, dtype,
                 )
-            query_ids = all_pos[first:end]
-            sink, masses = _teacher_leaf_logits(
-                q_scaled, q_grouped_mm, query_groups, restore, k_mm, k_sink, all_pos, query_ids, first, end,
-                chunk_size, config.key_tile_size, group_size, dtype,
-            )
-            teacher_lse = torch.logaddexp(sink, masses.logsumexp(-1, keepdim=True)) if streaming else None
+                teacher_lse = torch.logaddexp(sink, masses.logsumexp(-1, keepdim=True)) if streaming else None
             for index, (lk, lb) in enumerate(level_pairs):
                 width = chunk_size ** (index + 1)
                 if end <= width + 1:
