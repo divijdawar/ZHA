@@ -511,6 +511,7 @@ if TRITON_AVAILABLE:
         offs_nl = offs_nr // BLOCK_R
         offs_rl = offs_nr % BLOCK_R
         offs_nb = tl.arange(0, NODES_PER_BLOCK)
+        offs_r = tl.arange(0, BLOCK_R)
         offs_d = tl.arange(0, BLOCK_D)
         mask_m = offs_m < q_len
         q_pos = query_first + offs_m
@@ -564,20 +565,18 @@ if TRITON_AVAILABLE:
                 blk_max = ref_logits
                 blk_idx = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.uint8)
             elif NODES_PER_BLOCK == 1:
+                bm_1d = tl.max(ref_logits, axis=1)
+                blk_max = bm_1d[:, None]
                 if STORE_SCORES:
-                    bm_1d, bi_1d = tl.max(ref_logits, axis=1, return_indices=True, return_indices_tie_break_left=True)
-                    blk_max = bm_1d[:, None]
-                    blk_idx = bi_1d[:, None].to(tl.uint8)
+                    blk_idx = tl.min(tl.where(ref_logits == bm_1d[:, None], offs_r[None, :], 255), axis=1)[:, None].to(tl.uint8)
                 else:
-                    blk_max = tl.max(ref_logits, axis=1)[:, None]
                     blk_idx = tl.zeros((BLOCK_M, 1), dtype=tl.uint8)
             else:
                 r_3d = tl.reshape(ref_logits, (BLOCK_M, NODES_PER_BLOCK, BLOCK_R))
+                blk_max = tl.max(r_3d, axis=2)
                 if STORE_SCORES:
-                    blk_max, bi = tl.max(r_3d, axis=2, return_indices=True, return_indices_tie_break_left=True)
-                    blk_idx = bi.to(tl.uint8)
+                    blk_idx = tl.min(tl.where(r_3d == blk_max[:, :, None], offs_r[None, None, :], 255), axis=2).to(tl.uint8)
                 else:
-                    blk_max = tl.max(r_3d, axis=2)
                     blk_idx = tl.zeros((BLOCK_M, NODES_PER_BLOCK), dtype=tl.uint8)
 
             n_offs = n_start + offs_nb
@@ -619,20 +618,18 @@ if TRITON_AVAILABLE:
                 blk_max = ref_logits
                 blk_idx = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.uint8)
             elif NODES_PER_BLOCK == 1:
+                bm_1d = tl.max(ref_logits, axis=1)
+                blk_max = bm_1d[:, None]
                 if STORE_SCORES:
-                    bm_1d, bi_1d = tl.max(ref_logits, axis=1, return_indices=True, return_indices_tie_break_left=True)
-                    blk_max = bm_1d[:, None]
-                    blk_idx = bi_1d[:, None].to(tl.uint8)
+                    blk_idx = tl.min(tl.where(ref_logits == bm_1d[:, None], offs_r[None, :], 255), axis=1)[:, None].to(tl.uint8)
                 else:
-                    blk_max = tl.max(ref_logits, axis=1)[:, None]
                     blk_idx = tl.zeros((BLOCK_M, 1), dtype=tl.uint8)
             else:
                 r_3d = tl.reshape(ref_logits, (BLOCK_M, NODES_PER_BLOCK, BLOCK_R))
+                blk_max = tl.max(r_3d, axis=2)
                 if STORE_SCORES:
-                    blk_max, bi = tl.max(r_3d, axis=2, return_indices=True, return_indices_tie_break_left=True)
-                    blk_idx = bi.to(tl.uint8)
+                    blk_idx = tl.min(tl.where(r_3d == blk_max[:, :, None], offs_r[None, None, :], 255), axis=2).to(tl.uint8)
                 else:
-                    blk_max = tl.max(r_3d, axis=2)
                     blk_idx = tl.zeros((BLOCK_M, NODES_PER_BLOCK), dtype=tl.uint8)
 
             n_offs = n_start + offs_nb

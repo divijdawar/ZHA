@@ -169,15 +169,27 @@ def test_triton_qk_norm_rope_parity(
     qw = torch.randn(dim, device="cuda", dtype=dtype)
     kw = torch.randn(dim, device="cuda", dtype=dtype)
     bc = 1 if broadcast_rope else bsz
-    cos = torch.randn(bc, seq_len, dim, device="cuda", dtype=dtype)
-    sin = torch.randn(bc, seq_len, dim, device="cuda", dtype=dtype)
+    # Independent angles across both halves keep c0 != c1 and s0 != s1 while staying on [-1, 1] like RoPE.
+    angles = torch.randn(bc, seq_len, dim, device="cuda", dtype=torch.float32) * 10.0
+    cos = angles.cos().to(dtype)
+    sin = angles.sin().to(dtype)
     assert can_use_triton_qk_norm_rope(q, k, qw, kw, cos, sin)
     got_q, got_k = triton_qk_norm_rope(q, k, qw, kw, cos, sin, 1e-6, 1e-5)
     ref_q, ref_k = ref_qk_norm_rope(q, k, qw, kw, cos, sin, 1e-6, 1e-5)
+    ref_q_f32, ref_k_f32 = apply_rotary_pos_emb(
+        ref_rms_norm(q, qw, 1e-6).transpose(1, 2).float(),
+        ref_rms_norm(k, kw, 1e-5).transpose(1, 2).float(),
+        cos.float(),
+        sin.float(),
+    )
     assert got_q.is_contiguous() and got_k.is_contiguous()
     rtol, atol = _tolerances(dtype)
-    torch.testing.assert_close(got_q, ref_q, rtol=rtol, atol=atol)
-    torch.testing.assert_close(got_k, ref_k, rtol=rtol, atol=atol)
+    torch.testing.assert_close(got_q, ref_q_f32.to(dtype), rtol=rtol, atol=atol)
+    torch.testing.assert_close(got_k, ref_k_f32.to(dtype), rtol=rtol, atol=atol)
+    # Eager low-precision RoPE rounds q*cos and rotate_half(q)*sin separately before adding (up to 1-2 extra ULPs).
+    eager_atol = 6.5e-2 if dtype == torch.bfloat16 else (8e-3 if dtype == torch.float16 else atol)
+    torch.testing.assert_close(got_q, ref_q, rtol=rtol, atol=eager_atol)
+    torch.testing.assert_close(got_k, ref_k, rtol=rtol, atol=eager_atol)
 
 @_NEEDS_TRITON_CUDA
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
