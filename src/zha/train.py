@@ -13,7 +13,13 @@ from torch import Tensor
 from torch.nn.functional import pad
 
 from .config import TrainingConfig, ZHAConfig
-from .kernels import can_use_triton_teacher_leaf_lse, triton_teacher_leaf_lse
+from .kernels import (
+    can_use_triton_node_ops,
+    can_use_triton_teacher_leaf_lse,
+    triton_accumulate_node_grads,
+    triton_score_nodes_max_kl,
+    triton_teacher_leaf_lse,
+)
 from .module import ZHA
 from .tree import RotateQueries
 
@@ -339,6 +345,7 @@ def _accumulate_group_grads_block(
     grad_k[:, b_start:b_end].add_(grad_k_blk.view(m, n_blk, num_refs, dim), alpha=level_scale)
 
 def _level_kl(
+    q_tile: Tensor,
     q_grouped_mm: Tensor | None,
     query_groups: tuple[tuple[int, Tensor, Tensor, Tensor], ...],
     restore: Tensor | None,
@@ -359,7 +366,9 @@ def _level_kl(
     node_tile_size: int,
     row_lengths: Tensor | None,
     n_offsets: Tensor | None,
+    scale: float,
     *,
+    use_triton_nodes: bool = False,
     grad_k: Tensor | None = None,
     grad_b: Tensor | None = None,
     level_scale: float | None = None,
@@ -386,6 +395,22 @@ def _level_kl(
     if not torch.is_grad_enabled():
         assert teacher_lse is not None
         const_lse = torch.logaddexp(sink, tail)
+        if use_triton_nodes:
+            assert group_size is not None
+            scores, argmax, pred_lse, kl_per_q = triton_score_nodes_max_kl(
+                q_tile, level_keys, level_biases, masses, teacher_lse, const_lse,
+                query_first, width, complete, group_size, scale, store_scores=analytical,
+            )
+            if analytical:
+                assert scores is not None and argmax is not None
+                assert grad_k is not None and grad_b is not None and level_scale is not None
+                triton_accumulate_node_grads(
+                    q_tile, scores, argmax, masses, teacher_lse, pred_lse, row_lengths,
+                    grad_k, grad_b, query_first, width, complete, group_size, scale, level_scale,
+                )
+            if has_ineligible:
+                kl_per_q.masked_fill_(~eligible, 0.0)
+            return kl_per_q.sum()
         pred_lse = const_lse
         num_refs = level_keys.shape[3]
         idx_dtype = torch.uint8 if num_refs <= 256 else torch.int64
@@ -570,11 +595,6 @@ def _document_sums(
     scale = 1.0 / sqrt(dim)
     sums = [torch.zeros((), device=device, dtype=dtype) for _ in range(router.config.depth)]
     all_pos = torch.arange(length, device=device, dtype=torch.long)
-    n_offsets = (
-        torch.arange(config.node_tile_size, device=device, dtype=torch.int64) * num_refs
-        if scales is not None and num_refs > 1
-        else None
-    )
     streaming = scales is not None or not torch.is_grad_enabled()
     use_triton_teacher = (
         streaming
@@ -584,12 +604,15 @@ def _document_sums(
     k_mm = None if use_triton_teacher else (k_in if k_in.dtype == mm_dtype else k_in.to(mm_dtype))
     k_sink = None if use_triton_teacher else k_in[:, :, :1].to(dtype)
 
+    n_offsets = None
+    recompute_tree = scales is not None and router.config.depth > 1
     if scales is not None:
-        # Build under no_grad and pre-cast level keys once; rebuild only for the single
-        # backward pass so tree intermediates do not overlap with query-tile VRAM peak.
-        with torch.no_grad():
+        # For deep trees (depth > 1), build under no_grad and rebuild once for backward so
+        # tree intermediates do not overlap with the query-tile VRAM peak.
+        with torch.no_grad() if recompute_tree else nullcontext():
             state = router.build_tree(k_in, positions, rotate_queries=rotate_queries)
-        level_pairs = [(level.keys.to(mm_dtype), level.biases.to(dtype)) for level in state.levels]
+        saved_levels = () if recompute_tree else state.levels
+        level_pairs = [(level.keys.detach().to(mm_dtype), level.biases.detach().to(dtype)) for level in state.levels]
         grad_ks = [
             torch.zeros((batch_size, kv_heads, lk.shape[2], lk.shape[3], dim), device=device, dtype=dtype)
             for lk, _ in level_pairs
@@ -599,13 +622,24 @@ def _document_sums(
         del state
     elif not torch.is_grad_enabled():
         state = router.build_tree(k_in, positions, rotate_queries=rotate_queries)
+        saved_levels = ()
         level_pairs = [(level.keys.to(mm_dtype), level.biases.to(dtype)) for level in state.levels]
         grad_ks = grad_bs = touched = []
         del state
     else:
         state = router.build_tree(k_in, positions, rotate_queries=rotate_queries)
+        saved_levels = ()
         level_pairs = [(level.keys, level.biases) for level in state.levels]
         grad_ks = grad_bs = touched = []
+
+    use_triton_nodes = (
+        streaming
+        and group_size is not None
+        and bool(level_pairs)
+        and can_use_triton_node_ops(q_in, level_pairs[0][0], num_refs, dtype)
+    )
+    if scales is not None and num_refs > 1 and not use_triton_nodes:
+        n_offsets = torch.arange(config.node_tile_size, device=device, dtype=torch.int64) * num_refs
 
     with torch.no_grad() if scales is not None else nullcontext():
         for first in range(chunk_size + 1, length, config.query_tile_size):
@@ -618,8 +652,10 @@ def _document_sums(
                 sink, masses, teacher_lse = triton_teacher_leaf_lse(
                     q_tile, k_in, first, end, chunk_size, group_size, scale,
                 )
-                q_grouped_mm: Tensor | None = (q_tile * scale).to(mm_dtype).reshape(
-                    batch_size * kv_heads, group_size * q_len, dim,
+                q_grouped_mm: Tensor | None = (
+                    None
+                    if use_triton_nodes
+                    else (q_tile * scale).to(mm_dtype).reshape(batch_size * kv_heads, group_size * q_len, dim)
                 )
                 query_groups: tuple[tuple[int, Tensor, Tensor, Tensor], ...] = ()
             else:
@@ -653,9 +689,10 @@ def _document_sums(
                 if scales is not None:
                     touched[index] = True
                 sums[index] = sums[index] + _level_kl(
-                    q_grouped_mm, query_groups, restore, batch_size, kv_heads, group_size, q_len,
+                    q_tile, q_grouped_mm, query_groups, restore, batch_size, kv_heads, group_size, q_len,
                     lk, lb, sink, masses, teacher_lse, all_pos, query_ids, first, end, width,
-                    config.node_tile_size, row_lengths, n_offsets,
+                    config.node_tile_size, row_lengths, n_offsets, scale,
+                    use_triton_nodes=use_triton_nodes,
                     grad_k=grad_ks[index] if scales is not None else None,
                     grad_b=grad_bs[index] if scales is not None else None,
                     level_scale=scales[index] if scales is not None else None,
@@ -663,10 +700,14 @@ def _document_sums(
 
     if scales is not None and any(touched):
         del level_pairs, k_mm, k_sink
-        state = router.build_tree(k_in, positions, rotate_queries=rotate_queries)
+        orig_levels = (
+            router.build_tree(k_in, positions, rotate_queries=rotate_queries).levels
+            if recompute_tree
+            else saved_levels
+        )
         original: list[Tensor] = []
         grads: list[Tensor] = []
-        for index, orig_level in enumerate(state.levels):
+        for index, orig_level in enumerate(orig_levels):
             if touched[index]:
                 original.extend((orig_level.keys, orig_level.biases))
                 grads.extend((grad_ks[index].to(orig_level.keys.dtype), grad_bs[index].to(orig_level.biases.dtype)))

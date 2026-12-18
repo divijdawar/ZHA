@@ -300,7 +300,10 @@ def collect_update_microbatches(
         grouped: list[list[list[int]]] = []
         current: list[list[int]] = []
         for window in windows:
-            if current and (len(current) + 1) * len(current[0]) > max_tokens_per_microbatch:
+            if current and (
+                (len(current) + 1) * len(current[0]) > max_tokens_per_microbatch
+                or len(current[0]) * 2 > len(window) * 3
+            ):
                 grouped.append(current)
                 current = [window]
             else:

@@ -596,9 +596,10 @@ def test_capture_skips_lm_head_and_mask_caches_rope_and_matches_inverse_rope() -
     rope_calls = 0
     seen_masks.clear()
     m_fast = adapter.distill_step(model, trainer_fast, [{"input_ids": tokens, "attention_mask": mask}])
-    # 1 call from backbone.forward + 1 cached table call shared across all layers, levels, and tree rebuild.
+    # 1 call from inline backbone RoPE + 1 cached table call shared across all layers, levels, and tree rebuild.
     assert rope_calls == 2
-    assert seen_masks == [None]
+    # Inline Q/K capture bypasses backbone.forward to avoid duplicate RoPE and trailing-layer work.
+    assert seen_masks == []
 
     m_plain = adapter.distill_step(model, trainer_plain, [{"input_ids": tokens, "lengths": lengths}])
     m_alt = adapter.distill_step(model, trainer_alt, [{"input_ids": tokens_alt_pad, "lengths": lengths}])
@@ -618,5 +619,144 @@ def test_capture_skips_lm_head_and_mask_caches_rope_and_matches_inverse_rope() -
             rtol=1e-8,
         )
 
+    # Hook-based fallback (e.g. when eager attention is requested) still calls backbone.forward with attention_mask=None.
+    model.config._attn_implementation = "eager"
+    seen_masks.clear()
+    fallback_captured: dict[int, AttentionBatch] = {}
+    adapter.stream_layer_qk(
+        model, tokens, lambda i, b: fallback_captured.__setitem__(i, b), attention_mask=mask,
+    )
+    assert seen_masks == [None]
+    del model.config._attn_implementation
+
+    inline_captured: dict[int, AttentionBatch] = {}
+    adapter.stream_layer_qk(
+        model, tokens, lambda i, b: inline_captured.__setitem__(i, b), attention_mask=mask,
+    )
+    for idx in base_bundle.layer_indices:
+        torch.testing.assert_close(inline_captured[idx].queries, fallback_captured[idx].queries, atol=1e-12, rtol=1e-10)
+        torch.testing.assert_close(inline_captured[idx].keys, fallback_captured[idx].keys, atol=1e-12, rtol=1e-10)
+
     with pytest.raises(ValueError, match="not both"):
         adapter.stream_layer_qk(model, tokens, lambda _i, _b: None, attention_mask=mask, lengths=lengths)
+
+def test_inline_capture_drops_duplicate_rope_skips_last_tail_and_respects_fallbacks(monkeypatch) -> None:
+    import adapters.qwen3 as qwen3_mod
+    from test.test_qwen3_kernels import (
+        ref_add_rms_norm_,
+        ref_qk_norm_rope,
+        ref_rms_norm,
+        ref_swiglu_,
+    )
+
+    model = _build_tiny_qwen3(seed=17, dtype=torch.float32, num_hidden_layers=3)
+    for layer in model.model.layers:
+        layer.mlp.act_fn = nn.SiLU()
+    for mod in model.modules():
+        if isinstance(mod, _TinyQwen3RMSNorm):
+            mod.variance_epsilon = mod.eps
+    adapter = Qwen3Adapter()
+    tokens = torch.randint(0, model.config.vocab_size, (2, 11))
+    pos_ids = torch.arange(5, 16, dtype=torch.long).unsqueeze(0).expand(2, -1)
+
+    # Reference via hook-based fallback path.
+    model.config._attn_implementation = "eager"
+    ref_out: dict[int, AttentionBatch] = {}
+    adapter.stream_layer_qk(model, tokens, lambda i, b: ref_out.__setitem__(i, b), position_ids=pos_ids)
+    del model.config._attn_implementation
+
+    # Non-offloading accelerate-style _hf_hook on a single device must keep the inline path active.
+    class _FakeHFHook:
+        def __init__(self, offload: bool) -> None:
+            self.offload = offload
+            self.weights_map = None
+
+    model.model._hf_hook = _FakeHFHook(offload=False)
+
+    # Inline PyTorch path: RoPE called once per layer (3, not 6); backbone.norm and last-layer tail skipped.
+    rope_apply_calls = 0
+    orig_apply = qwen3_mod.apply_rotary_pos_emb
+
+    def spy_apply(*args: Any, **kwargs: Any) -> tuple[Tensor, Tensor]:
+        nonlocal rope_apply_calls
+        rope_apply_calls += 1
+        return orig_apply(*args, **kwargs)
+
+    def forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("trailing module must not be invoked during inline Q/K capture")
+
+    monkeypatch.setattr(qwen3_mod, "apply_rotary_pos_emb", spy_apply)
+    orig_backbone_fwd = model.model.forward
+    backbone_calls = 0
+
+    def spy_backbone(*args: Any, **kwargs: Any) -> Tensor:
+        nonlocal backbone_calls
+        backbone_calls += 1
+        return orig_backbone_fwd(*args, **kwargs)
+
+    monkeypatch.setattr(model.model, "forward", spy_backbone)
+    monkeypatch.setattr(model.model.norm, "forward", forbid)
+    last_layer = model.model.layers[-1]
+    monkeypatch.setattr(last_layer.self_attn.v_proj, "forward", forbid)
+    monkeypatch.setattr(last_layer.self_attn.o_proj, "forward", forbid)
+    monkeypatch.setattr(last_layer.post_attention_layernorm, "forward", forbid)
+    monkeypatch.setattr(last_layer.mlp, "forward", forbid)
+
+    inline_out: dict[int, AttentionBatch] = {}
+    adapter.stream_layer_qk(model, tokens, lambda i, b: inline_out.__setitem__(i, b), position_ids=pos_ids)
+    assert backbone_calls == 0
+    assert rope_apply_calls == 3
+    for idx in range(3):
+        torch.testing.assert_close(inline_out[idx].queries, ref_out[idx].queries, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(inline_out[idx].keys, ref_out[idx].keys, atol=1e-5, rtol=1e-5)
+
+    # Monkeypatched Triton kernel dispatch routes all four fused ops with exact call counts.
+    counts = {"rms": 0, "add_rms": 0, "qk_rope": 0, "swiglu": 0}
+
+    def fake_rms(x: Tensor, w: Tensor, eps: float) -> Tensor:
+        counts["rms"] += 1
+        return ref_rms_norm(x, w, eps)
+
+    def fake_add_rms(r: Tensor, d: Tensor, w: Tensor, eps: float) -> Tensor:
+        counts["add_rms"] += 1
+        return ref_add_rms_norm_(r, d, w, eps)
+
+    def fake_qk_rope(q: Tensor, k: Tensor, qw: Tensor, kw: Tensor, c: Tensor, s: Tensor, qe: float, ke: float) -> tuple[Tensor, Tensor]:
+        counts["qk_rope"] += 1
+        return ref_qk_norm_rope(q, k, qw, kw, c, s, qe, ke)
+
+    def fake_swiglu(g: Tensor, u: Tensor) -> Tensor:
+        counts["swiglu"] += 1
+        return ref_swiglu_(g, u)
+
+    monkeypatch.setattr(qwen3_mod, "can_use_triton_rms_norm", lambda *_a: True)
+    monkeypatch.setattr(qwen3_mod, "can_use_triton_add_rms_norm", lambda *_a: True)
+    monkeypatch.setattr(qwen3_mod, "can_use_triton_qk_norm_rope", lambda *_a: True)
+    monkeypatch.setattr(qwen3_mod, "can_use_triton_swiglu", lambda *_a: True)
+    monkeypatch.setattr(qwen3_mod, "triton_rms_norm", fake_rms)
+    monkeypatch.setattr(qwen3_mod, "triton_add_rms_norm_", fake_add_rms)
+    monkeypatch.setattr(qwen3_mod, "triton_qk_norm_rope", fake_qk_rope)
+    monkeypatch.setattr(qwen3_mod, "triton_swiglu_", fake_swiglu)
+
+    rope_apply_calls = 0
+    fused_out: dict[int, AttentionBatch] = {}
+    adapter.stream_layer_qk(model, tokens, lambda i, b: fused_out.__setitem__(i, b), position_ids=pos_ids)
+    assert rope_apply_calls == 0
+    assert counts == {"rms": 1, "add_rms": 4, "qk_rope": 3, "swiglu": 2}
+    for idx in range(3):
+        torch.testing.assert_close(fused_out[idx].queries, ref_out[idx].queries, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(fused_out[idx].keys, ref_out[idx].keys, atol=1e-5, rtol=1e-5)
+
+    # Guardrail fallbacks: offloading hook, user forward hook, and sliding_window disable inline capture.
+    fp = adapter.fingerprint(model)
+    assert qwen3_mod._can_use_inline_qwen3_capture(model, model.model, fp) == torch.device("cpu")
+    model.model._hf_hook = _FakeHFHook(offload=True)
+    assert qwen3_mod._can_use_inline_qwen3_capture(model, model.model, fp) is None
+    del model.model._hf_hook
+    handle = model.model.layers[0].self_attn.register_forward_hook(lambda _m, _i, _o: None)
+    try:
+        assert qwen3_mod._can_use_inline_qwen3_capture(model, model.model, fp) is None
+    finally:
+        handle.remove()
+    model.model.layers[0].self_attn.sliding_window = 4
+    assert qwen3_mod._can_use_inline_qwen3_capture(model, model.model, fp) is None

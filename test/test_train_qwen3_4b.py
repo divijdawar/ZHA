@@ -196,6 +196,24 @@ def test_windowing_and_microbatch_bucketing() -> None:
             assert batch["attention_mask"] is not None
             assert torch.equal(batch["lengths"], batch["attention_mask"].sum(dim=1))
 
+    # The 1.5x max-length-ratio cap prevents pairing very short docs into a long microbatch.
+    class _FixedStream:
+        def __init__(self, lens: list[int]) -> None:
+            self._it = iter([("s", [1] * n) for n in lens])
+
+        def next_window(self) -> tuple[str, list[int]]:
+            return next(self._it)
+
+    ratio_batches, _, _ = collect_update_microbatches(
+        _FixedStream([100, 80, 30]),  # type: ignore[arg-type]
+        tokens_per_update=210,
+        microbatch_size=1,
+        max_tokens_per_microbatch=1000,
+        pad_token_id=0,
+        device="cpu",
+    )
+    assert [tuple(b["input_ids"].shape) for b in ratio_batches] == [(2, 100), (1, 30)]
+
 def test_paper_mode_defaults_match_table_ii() -> None:
     paper = RUN_MODES["paper"]
     assert paper["max_seq_len"] == 32_768

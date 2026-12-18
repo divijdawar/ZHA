@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 from torch import Tensor, nn
+import torch.nn.functional as F
 
 from zha.config import ZHAConfig
 from zha.module import ZHA
@@ -18,6 +19,16 @@ from .base import (
     MultiLayerReferenceTrainer,
     RouterBundle,
     ZHACache,
+)
+from .qwen3_kernels import (
+    can_use_triton_add_rms_norm,
+    can_use_triton_qk_norm_rope,
+    can_use_triton_rms_norm,
+    can_use_triton_swiglu,
+    triton_add_rms_norm_,
+    triton_qk_norm_rope,
+    triton_rms_norm,
+    triton_swiglu_,
 )
 
 QWEN3_4B_MODEL_ID = "Qwen/Qwen3-4B-Instruct-2507"
@@ -159,6 +170,173 @@ def _validate_lengths(lengths: Tensor, batch: int, seq_len: int) -> Tensor:
     if any(not 0 <= int(count) <= seq_len for count in cpu_lengths.tolist()):
         raise ValueError(f"lengths must be within 0..{seq_len}")
     return cpu_lengths
+
+_SDPA_ENABLE_GQA: bool | None = None
+
+def _sdpa_supports_enable_gqa() -> bool:
+    global _SDPA_ENABLE_GQA
+    if _SDPA_ENABLE_GQA is None:
+        probe = torch.zeros((1, 1, 1, 1), dtype=torch.float32)
+        try:
+            F.scaled_dot_product_attention(probe, probe, probe, enable_gqa=True)
+            _SDPA_ENABLE_GQA = True
+        except TypeError:
+            _SDPA_ENABLE_GQA = False
+    return _SDPA_ENABLE_GQA
+
+def _is_offload_hf_hook(hook: Any) -> bool:
+    if hook is None:
+        return False
+    if getattr(hook, "offload", False) or getattr(hook, "weights_map", None) is not None:
+        return True
+    nested = getattr(hook, "hooks", None)
+    return any(_is_offload_hf_hook(child) for child in nested) if nested is not None else False
+
+def _has_blocking_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or _is_offload_hf_hook(getattr(module, "_hf_hook", None))
+    )
+
+def _extract_rms_norm(module: nn.Module, expected_dim: int) -> tuple[Tensor, float] | None:
+    weight = getattr(module, "weight", None)
+    if not isinstance(weight, Tensor) or weight.ndim != 1 or weight.shape[0] != expected_dim:
+        return None
+    if getattr(module, "bias", None) is not None:
+        return None
+    if (
+        getattr(module, "offset", 0.0) != 0.0
+        or getattr(module, "unit_offset", False)
+        or getattr(module, "add_unit_offset", False)
+    ):
+        return None
+    name = type(module).__name__
+    if "Gemma" in name:
+        return None
+    eps = getattr(module, "variance_epsilon", getattr(module, "eps", None))
+    if eps is None or isinstance(eps, bool) or not isinstance(eps, (int, float)):
+        return None
+    if not (hasattr(module, "variance_epsilon") or isinstance(module, nn.RMSNorm) or "RMSNorm" in name):
+        return None
+    return weight, float(eps)
+
+def _can_fuse_silu_mlp(mlp: nn.Module, config: Any) -> bool:
+    if not (hasattr(mlp, "gate_proj") and hasattr(mlp, "up_proj") and hasattr(mlp, "down_proj")):
+        return False
+    if _has_blocking_hooks(mlp.gate_proj) or _has_blocking_hooks(mlp.up_proj) or _has_blocking_hooks(mlp.down_proj):
+        return False
+    if getattr(config, "hidden_act", "silu") != "silu":
+        return False
+    act_fn = getattr(mlp, "act_fn", None)
+    if act_fn is None:
+        return False
+    return isinstance(act_fn, nn.SiLU) or type(act_fn).__name__ == "SiLUActivation" or act_fn is F.silu
+
+def _apply_rms_norm(x: Tensor, norm: nn.Module, spec: tuple[Tensor, float] | None) -> Tensor:
+    if spec is not None:
+        weight, eps = spec
+        if can_use_triton_rms_norm(x, weight):
+            return triton_rms_norm(x, weight, eps)
+    return norm(x)
+
+def _apply_add_rms_norm_(residual: Tensor, delta: Tensor, norm: nn.Module, spec: tuple[Tensor, float] | None) -> Tensor:
+    if spec is not None:
+        weight, eps = spec
+        if can_use_triton_add_rms_norm(residual, delta, weight):
+            return triton_add_rms_norm_(residual, delta, weight, eps)
+    residual.add_(delta)
+    return norm(residual)
+
+def _apply_qk_norm_rope(
+    q_raw: Tensor,
+    k_raw: Tensor,
+    q_norm: nn.Module,
+    k_norm: nn.Module,
+    q_spec: tuple[Tensor, float] | None,
+    k_spec: tuple[Tensor, float] | None,
+    cos: Tensor,
+    sin: Tensor,
+    bsz: int,
+    seq_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> tuple[Tensor, Tensor]:
+    q_view = q_raw.view(bsz, seq_len, num_heads, head_dim)
+    k_view = k_raw.view(bsz, seq_len, num_kv_heads, head_dim)
+    if q_spec is not None and k_spec is not None:
+        q_weight, q_eps = q_spec
+        k_weight, k_eps = k_spec
+        if can_use_triton_qk_norm_rope(q_view, k_view, q_weight, k_weight, cos, sin):
+            return triton_qk_norm_rope(q_view, k_view, q_weight, k_weight, cos, sin, q_eps, k_eps)
+    q = q_norm(q_view).transpose(1, 2)
+    k = k_norm(k_view).transpose(1, 2)
+    return apply_rotary_pos_emb(q, k, cos, sin)
+
+def _can_use_inline_qwen3_capture(
+    model: nn.Module,
+    backbone: nn.Module,
+    fp: BackboneFingerprint,
+) -> torch.device | None:
+    """Return the single non-meta backbone device when inline Q/K capture is safe."""
+    config = getattr(model, "config", None) or getattr(backbone, "config", None)
+    if getattr(config, "_attn_implementation", None) not in (None, "sdpa"):
+        return None
+    if getattr(config, "sliding_window", None) is not None and getattr(config, "use_sliding_window", True):
+        return None
+    if not (hasattr(backbone, "embed_tokens") and hasattr(backbone, "layers") and hasattr(backbone, "rotary_emb")):
+        return None
+    if len(backbone.layers) != fp.num_layers or fp.head_dim % 2 != 0:
+        return None
+    if fp.num_attention_heads != fp.num_key_value_heads and not _sdpa_supports_enable_gqa():
+        return None
+    if (
+        _has_blocking_hooks(backbone)
+        or _has_blocking_hooks(backbone.embed_tokens)
+        or _has_blocking_hooks(backbone.rotary_emb)
+    ):
+        return None
+    expected_groups = fp.num_attention_heads // fp.num_key_value_heads
+    for layer in backbone.layers:
+        if not all(hasattr(layer, attr) for attr in ("input_layernorm", "self_attn", "post_attention_layernorm", "mlp")):
+            return None
+        if getattr(layer, "attention_type", "full_attention") != "full_attention":
+            return None
+        if (
+            _has_blocking_hooks(layer)
+            or _has_blocking_hooks(layer.input_layernorm)
+            or _has_blocking_hooks(layer.post_attention_layernorm)
+            or _has_blocking_hooks(layer.mlp)
+        ):
+            return None
+        attn = layer.self_attn
+        if isinstance(attn, ZHAQwen3Attention):
+            return None
+        if not all(hasattr(attn, attr) for attr in ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm")):
+            return None
+        if _has_blocking_hooks(attn) or any(
+            _has_blocking_hooks(getattr(attn, attr))
+            for attr in ("q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm")
+        ):
+            return None
+        if getattr(attn, "head_dim", fp.head_dim) != fp.head_dim:
+            return None
+        if getattr(attn, "num_key_value_groups", expected_groups) != expected_groups:
+            return None
+        if getattr(attn, "sliding_window", None) is not None or getattr(attn, "is_sliding", False):
+            return None
+        if getattr(attn, "s_aux", None) is not None:
+            return None
+        if attn.training and getattr(attn, "attention_dropout", 0.0) != 0.0:
+            return None
+    devices: set[torch.device] = set()
+    for mod in (backbone.embed_tokens, backbone.layers, backbone.rotary_emb):
+        for tensor in (*mod.parameters(), *mod.buffers()):
+            devices.add(tensor.device)
+            if len(devices) > 1 or tensor.device.type == "meta":
+                return None
+    return next(iter(devices)) if devices else None
 
 class ZHAQwen3Attention(nn.Module):
     """Drop-in Qwen3Attention wrapper preserving native projections, QK-norm, and RoPE."""
@@ -431,6 +609,14 @@ class Qwen3Adapter:
             cpu_lengths = mask_lengths.to(device="cpu") if mask_lengths is not None else None
         if cpu_lengths is not None and all(int(count) == seq_len for count in cpu_lengths.tolist()):
             cpu_lengths = None
+
+        inline_device = _can_use_inline_qwen3_capture(model, backbone, fp)
+        if inline_device is not None:
+            self._stream_layer_qk_inline(
+                model, backbone, fp, inline_device, input_ids, on_layer_batch, cpu_lengths, position_ids,
+            )
+            return
+
         handles: list[Any] = []
         scratch: dict[int, dict[str, Any]] = {}
         visited: set[int] = set()
@@ -475,6 +661,107 @@ class Qwen3Adapter:
 
         if len(visited) != fp.num_layers:
             raise RuntimeError("did not stream Q/K for every Qwen3 layer")
+
+    @staticmethod
+    def _stream_layer_qk_inline(
+        model: nn.Module,
+        backbone: nn.Module,
+        fp: BackboneFingerprint,
+        device: torch.device,
+        input_ids: Tensor,
+        on_layer_batch: Callable[[int, AttentionBatch], None],
+        cpu_lengths: Tensor | None,
+        position_ids: Tensor | None,
+    ) -> None:
+        """Run frozen Qwen3 layers inline to avoid duplicate RoPE and fuse norm/SwiGLU ops."""
+        config = getattr(model, "config", None) or getattr(backbone, "config", None)
+        bsz, seq_len = input_ids.shape
+        num_heads = fp.num_attention_heads
+        num_kv_heads = fp.num_key_value_heads
+        head_dim = fp.head_dim
+        enable_gqa = num_heads != num_kv_heads
+        last_idx = fp.num_layers - 1
+
+        with torch.no_grad():
+            ids = input_ids if input_ids.device == device else input_ids.to(device=device)
+            hidden_states = backbone.embed_tokens(ids)
+            if not hidden_states.is_contiguous():
+                hidden_states = hidden_states.contiguous()
+            hidden_dim = int(hidden_states.shape[-1])
+            if position_ids is None:
+                rope_pos_ids = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
+                pos_out: Tensor | None = None
+            else:
+                pos_out = position_ids if position_ids.device == device else position_ids.to(device=device)
+                rope_pos_ids = pos_out.to(dtype=torch.long)
+                if rope_pos_ids.ndim == 1:
+                    rope_pos_ids = rope_pos_ids.unsqueeze(0)
+            cos, sin = backbone.rotary_emb(hidden_states, rope_pos_ids)
+            cos = cos.detach()
+            sin = sin.detach()
+
+            first_ln = backbone.layers[0].input_layernorm
+            normed = _apply_rms_norm(hidden_states, first_ln, _extract_rms_norm(first_ln, hidden_dim))
+            for idx, layer in enumerate(backbone.layers):
+                attn = layer.self_attn
+                q_raw = attn.q_proj(normed)
+                k_raw = attn.k_proj(normed)
+                q_rot, k_rot = _apply_qk_norm_rope(
+                    q_raw, k_raw,
+                    attn.q_norm, attn.k_norm,
+                    _extract_rms_norm(attn.q_norm, head_dim),
+                    _extract_rms_norm(attn.k_norm, head_dim),
+                    cos, sin,
+                    bsz, seq_len, num_heads, num_kv_heads, head_dim,
+                )
+                del q_raw, k_raw
+                if idx == last_idx:
+                    del normed
+                    on_layer_batch(idx, AttentionBatch(q_rot.detach(), k_rot.detach(), lengths=cpu_lengths, positions=pos_out))
+                    del q_rot, k_rot
+                    break
+
+                v_states = attn.v_proj(normed).view(bsz, seq_len, num_kv_heads, head_dim).transpose(1, 2)
+                del normed
+                if seq_len == 0:
+                    attn_out = q_rot.new_empty(q_rot.shape)
+                else:
+                    scaling = float(getattr(attn, "scaling", head_dim ** -0.5))
+                    if enable_gqa:
+                        attn_out = F.scaled_dot_product_attention(
+                            q_rot, k_rot, v_states, attn_mask=None, dropout_p=0.0,
+                            is_causal=True, scale=scaling, enable_gqa=True,
+                        )
+                    else:
+                        attn_out = F.scaled_dot_product_attention(
+                            q_rot, k_rot, v_states, attn_mask=None, dropout_p=0.0,
+                            is_causal=True, scale=scaling,
+                        )
+                del v_states
+                attn_proj = attn.o_proj(attn_out.transpose(1, 2).reshape(bsz, seq_len, num_heads * head_dim))
+                del attn_out
+                post_ln = layer.post_attention_layernorm
+                normed = _apply_add_rms_norm_(hidden_states, attn_proj, post_ln, _extract_rms_norm(post_ln, hidden_dim))
+                del attn_proj
+
+                on_layer_batch(idx, AttentionBatch(q_rot.detach(), k_rot.detach(), lengths=cpu_lengths, positions=pos_out))
+                del q_rot, k_rot
+
+                mlp = layer.mlp
+                if _can_fuse_silu_mlp(mlp, config):
+                    gate = mlp.gate_proj(normed)
+                    up = mlp.up_proj(normed)
+                    del normed
+                    gate = triton_swiglu_(gate, up) if can_use_triton_swiglu(gate, up) else F.silu(gate).mul_(up)
+                    del up
+                    mlp_out = mlp.down_proj(gate)
+                    del gate
+                else:
+                    mlp_out = mlp(normed)
+                    del normed
+                next_ln = backbone.layers[idx + 1].input_layernorm
+                normed = _apply_add_rms_norm_(hidden_states, mlp_out, next_ln, _extract_rms_norm(next_ln, hidden_dim))
+                del mlp_out
 
     def distill_microbatch(
         self,
